@@ -16,6 +16,9 @@ import { info as logInfo, warn as logWarn, error as logError } from '../lib/logg
 import { activeWorktrees, worktreeCreate, worktreeRehydrate, worktreeGetBranch, worktreeStatus, worktreeRemove } from './worktree.mjs'
 
 const CODEX_MODELS = [
+  { value: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', description: 'Flagship - complex coding, visual design, and research' },
+  { value: 'gpt-6.3-astra:272k', displayName: 'GPT-6.3 Astra (272K)', description: 'GPT-6.3 Astra - 272K context window' },
+  { value: 'gpt-6.3-astra:872k', displayName: 'GPT-6.3 Astra (872K)', description: 'GPT-6.3 Astra - 872K context window' },
   { value: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', description: 'Most capable - complex, demanding work' },
   { value: 'gpt-6.2-astra:272k', displayName: 'GPT-6.2 Astra (272K)', description: 'GPT-6.2 Astra - 272K context window' },
   { value: 'gpt-6.2-astra:872k', displayName: 'GPT-6.2 Astra (872K)', description: 'GPT-6.2 Astra - 872K context window' },

@@ -40,8 +40,9 @@ async function inProcess() {
   const { getCodexSupportedModels, splitCodexModelSelection } = await import('../src/handlers/codex.mjs')
   const codexModels = getCodexSupportedModels()
   assert.deepEqual(
-    codexModels.slice(0, 16).map(model => model.value),
+    codexModels.slice(0, 19).map(model => model.value),
     [
+      'gpt-6.3-astra', 'gpt-6.3-astra:272k', 'gpt-6.3-astra:872k',
       'gpt-6.2-astra', 'gpt-6.2-astra:272k', 'gpt-6.2-astra:872k',
       'gpt-6.1-sol', 'gpt-6.1-sol:272k', 'gpt-6.1-sol:872k',
       'gpt-6-astra', 'gpt-6-astra:272k', 'gpt-6-astra:872k',
@@ -52,6 +53,9 @@ async function inProcess() {
     'Codex sidecar model catalog should follow the Codex catalog priority with GPT-6 context-window presets',
   )
   assert.deepEqual(splitCodexModelSelection('gpt-6-astra:872k'), { model: 'gpt-6-astra', contextWindow: 872_000 })
+  assert.deepEqual(splitCodexModelSelection('gpt-6.3-astra:272k'), { model: 'gpt-6.3-astra', contextWindow: 272_000 })
+  assert.deepEqual(splitCodexModelSelection('gpt-6.3-astra:872k'), { model: 'gpt-6.3-astra', contextWindow: 872_000 })
+  assert.deepEqual(splitCodexModelSelection('gpt-6.3-astra'), { model: 'gpt-6.3-astra', contextWindow: null })
   assert.deepEqual(splitCodexModelSelection('gpt-6-astra'), { model: 'gpt-6-astra', contextWindow: null })
   assert.deepEqual(splitCodexModelSelection('vendor:model'), { model: 'vendor:model', contextWindow: null })
   assert.ok(codexModels.every(model => model.source === 'builtin' && typeof model.description === 'string'))
