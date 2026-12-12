@@ -4,6 +4,7 @@ import en from './locales/en.json'
 import zhTW from './locales/zh-TW.json'
 import zhCN from './locales/zh-CN.json'
 import ja from './locales/ja.json'
+import ar from './locales/ar.json'
 
 i18next
   .use(initReactI18next)
@@ -13,6 +14,7 @@ i18next
       'zh-TW': { translation: zhTW },
       'zh-CN': { translation: zhCN },
       ja: { translation: ja },
+      ar: { translation: ar },
     },
     lng: 'en',
     fallbackLng: 'en',

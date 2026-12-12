@@ -675,6 +675,7 @@ export function SettingsPanel({ onClose, isRemoteProfile = false, remoteOrigin =
                     <option value="zh-TW">繁體中文</option>
                     <option value="zh-CN">简体中文</option>
                     <option value="ja">日本語</option>
+                    <option value="ar">العربية</option>
                   </select>
                 </div>
               </div>

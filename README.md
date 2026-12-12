@@ -177,7 +177,7 @@ When enabled in **Settings → Agents → cx semantic navigation**, BAT:
 After installing, run `cx lang add <language>` for each language you want grammars for (e.g. `rust`, `typescript`, `python`), then toggle the option in BAT settings. The toggle is off by default — agents continue to work normally without `cx` installed.
 
 ### Internationalization (i18n)
-- **English**, **Traditional Chinese (繁體中文)**, **Simplified Chinese (简体中文)**
+- **English**, **Traditional Chinese (繁體中文)**, **Simplified Chinese (简体中文)**, **Japanese (日本語)**, **Arabic (العربية)**
 
 ---
 
