@@ -2799,14 +2799,18 @@ fn invoke_rust_for_remote(
             })
         }
         "claude:send-message" => {
+            let audio_paths = optional_string_vec_param(params, "audioPaths");
             let Some(route) = codex_for_remote_session(ctx, channel, params) else {
+                if !audio_paths.is_empty() {
+                    return Some(Err("Native audio requires a running Codex session.".into()));
+                }
                 return None;
             };
             route.and_then(|(codex, session_id)| {
                 let prompt = string_param(params, "prompt", channel)?;
                 let images = optional_string_vec_param(params, "images");
                 codex
-                    .send_message(&ctx, session_id, prompt, images)
+                    .send_message(&ctx, session_id, prompt, images, audio_paths)
                     .map_err(bridge_error_message)
             })
         }

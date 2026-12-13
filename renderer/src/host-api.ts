@@ -978,7 +978,7 @@ function createTauriHost(): BatAppAPI {
             prompt: string,
             images?: string[],
             autoCompactWindow?: number | null,
-            clientMessage?: { id?: string; displayContent?: string; suppressUserEcho?: boolean },
+            clientMessage?: { id?: string; displayContent?: string; suppressUserEcho?: boolean; audioPaths?: string[] },
           ) => {
             const startedAt = performance.now()
             tauriDebugLog('[tauri:claude.sendMessage] start', {
@@ -996,6 +996,7 @@ function createTauriHost(): BatAppAPI {
                 clientMessageId: clientMessage?.id,
                 displayPrompt: clientMessage?.displayContent,
                 suppressUserEcho: clientMessage?.suppressUserEcho,
+                ...(clientMessage?.audioPaths?.length ? { audioPaths: clientMessage.audioPaths } : {}),
               })
               tauriDebugLog('[tauri:claude.sendMessage] end', {
                 sessionId,

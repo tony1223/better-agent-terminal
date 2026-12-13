@@ -31,6 +31,7 @@ import { RemoteUploadConfirmDialog } from './RemoteUploadConfirmDialog'
 import { getHostUsageSnapshot, rateLimitsFromHostUsage, subscribeHostUsage } from '../utils/claude-usage-cache'
 import { displayNameForClaudeSelection } from '../utils/claude-model-presets'
 import { CODEX_MODELS, DEFAULT_CODEX_MODEL, codexModelValueForRow, groupCodexModelRows, splitCodexModelSelection, type CodexModelPickerRow } from '../utils/codex-models'
+import { codexAttachmentMode, prepareCodexAttachments } from '../utils/codex-attachments'
 import { shouldNavigateInputHistoryFromTextarea } from '../utils/input-history-navigation'
 import { buildSnippetContextPrompt, parseSnippetSlashCommand, type SnippetForContext } from '../utils/snippet-command'
 import { createToolRenderCache, getOrComputeToolRender, pruneToolRenderCache } from '../utils/tool-result-cache'
@@ -1373,6 +1374,9 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         // Deduplicate by id; for user messages also dedup by content+timestamp proximity
         // (the sender already adds the message locally, backend broadcasts it for other windows)
+        if (message.role === 'user' && !currentTurnMsgIdRef.current) {
+          currentTurnMsgIdRef.current = message.id
+        }
         const prevThinking = streamingThinkingStore.peek()
         const finalMsg = (!message.thinking && prevThinking && message.role === 'assistant')
           ? { ...message, thinking: prevThinking }
@@ -2207,9 +2211,17 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     prompt: string,
     images?: string[],
     autoCompactWindow?: number | null,
-    clientMessage?: { id?: string; displayContent?: string; suppressUserEcho?: boolean },
+    clientMessage?: { id?: string; displayContent?: string; suppressUserEcho?: boolean; audioPaths?: string[] },
   ) => {
     await ensureSessionStarted()
+    if (clientMessage?.audioPaths?.length && isRemoteConnected) {
+      // Older remote hosts ignore trailing IPC arguments, which would send
+      // the prompt without its recording. Check the connected host first.
+      const models: ModelInfo[] = await host.claude.getSupportedModels(sessionId)
+      if (!models?.some(m => m.value === 'gpt-6.3-astra' && m.inputModalities?.includes('audio'))) {
+        throw new Error('Update Better Agent Terminal on the remote host to send native audio.')
+      }
+    }
     const recoverMissingSession = async (message: string) => {
       host.debug.log(`[Codex:${sessionId.slice(0, 8)}] sendMessage hit no-cwd (runtime restarted) — dropping phantom session, re-establishing, and retrying`)
       await host.claude.stopSession(sessionId).catch((stopErr: unknown) => {
@@ -2237,7 +2249,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       if (!isMissingSessionCwdError(message)) throw err
       return await recoverMissingSession(message)
     }
-  }, [ensureSessionStarted, sessionId])
+  }, [ensureSessionStarted, sessionId, isRemoteConnected])
 
   // Fetch supported models on demand when model list is opened (no session required)
   useEffect(() => {
@@ -3048,7 +3060,8 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     }
 
     const imageDataUrls = attachedImages.map(i => i.dataUrl)
-    const filePaths = attachedFiles.map(f => f.path)
+    const { prompt: promptToSend, audioPaths, hasVideo } = prepareCodexAttachments(trimmed, attachedFiles, currentModel)
+    const hasMedia = hasVideo || audioPaths.length > 0
     clearInput()
     setAttachedImages([])
     setAttachedFiles([])
@@ -3059,28 +3072,23 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     setStreamingText('')
     setStreamingThinking('')
 
-    // Build prompt with file paths prepended
-    let promptToSend = trimmed
-    if (filePaths.length > 0) {
-      const filePrefix = filePaths.map(p => `@${p}`).join('\n')
-      promptToSend = filePrefix + (trimmed ? '\n\n' + trimmed : '')
-    }
-
     // Echo the user message locally so it appears immediately. Remote clients
     // tag it 'sending' (ghosted) until the host acks via invoke-result / echoes
     // it back; running turns still wait for the host so wrapping/queueing stays
     // consistent.
-    const shouldEchoUserMessageLocally = !isStreaming
+    // Media turns wait for the host echo. A local filename summary would
+    // duplicate the host's video path or audio attachment note.
+    const shouldEchoUserMessageLocally = !isStreaming && !hasMedia
     const imageNote = imageDataUrls.length > 0
       ? `\n[${imageDataUrls.length} image${imageDataUrls.length > 1 ? 's' : ''} attached]`
       : ''
-    const fileNames = filePaths.map(p => p.split('/').pop()).join(', ')
-    const fileNote = filePaths.length > 0
-      ? `\n[${filePaths.length} file${filePaths.length > 1 ? 's' : ''} attached: ${fileNames}]`
+    const fileNames = attachedFiles.map(f => f.name).join(', ')
+    const fileNote = attachedFiles.length > 0
+      ? `\n[${attachedFiles.length} file${attachedFiles.length > 1 ? 's' : ''} attached: ${fileNames}]`
       : ''
     const displayContent = (trimmed + imageNote + fileNote).replace(/^\n/, '')
     const userMsgId = `user-${Date.now()}`
-    currentTurnMsgIdRef.current = userMsgId
+    currentTurnMsgIdRef.current = shouldEchoUserMessageLocally ? userMsgId : null
     if (shouldEchoUserMessageLocally) {
       setMessages(prev => [...prev, {
         id: userMsgId,
@@ -3094,7 +3102,10 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
 
     try {
       const sendInvokeStarted = performance.now()
-      const result = await sendClaudeMessage(promptToSend, imageDataUrls.length > 0 ? imageDataUrls : undefined) as {
+      const result = await sendClaudeMessage(
+        promptToSend, imageDataUrls.length > 0 ? imageDataUrls : undefined,
+        undefined, audioPaths.length ? { audioPaths } : undefined,
+      ) as {
         ok?: boolean
         error?: string
         errorEmitted?: boolean
@@ -3127,6 +3138,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       setStreamingThinking('')
       setPendingPermission(null)
       setSessionMeta(prev => clearRuntimeStatusMeta(prev))
+      if (hasMedia && !inputValueRef.current.trim()) {
+        setInputValue(trimmed)
+        setAttachedFiles(prev => prev.length ? prev : attachedFiles)
+        setAttachedImages(prev => prev.length ? prev : attachedImages)
+      }
       if (isRemoteDisconnectedError(message)) {
         // The remote dropped before the message left this machine. Restore the
         // user's text so nothing is lost, drop the optimistic echo, and tell
@@ -3169,7 +3185,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }])
       }
     }
-  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending])
+  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, currentModel, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending])
 
   const handleInterrupt = useCallback(() => {
     if (!isStreaming) return
@@ -3819,7 +3835,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     setAttachedFiles(prev => {
       if (prev.length >= MAX_FILES) return prev
       if (prev.some(f => f.path === filePath)) return prev
-      const name = filePath.split('/').pop() || filePath
+      const name = filePath.split(/[\\/]/).pop() || filePath
       return [...prev, { path: filePath, name }]
     })
   }, [])
@@ -5578,24 +5594,50 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
                 </button>
               </div>
             ))}
-            {attachedFiles.map(file => (
-              <div key={file.path} className="claude-attachment-file" title={file.path}>
-                <span className="claude-attachment-file-icon">&#128196;</span>
-                <span className="claude-attachment-file-name">{file.name}</span>
-                <button
-                  className="claude-attachment-remove"
-                  onClick={() => removeFile(file.path)}
-                  title={t('claude.removeFile')}
-                >
-                  &times;
-                </button>
-              </div>
-            ))}
+            {attachedFiles.map(file => {
+              const mode = codexAttachmentMode(file, currentModel)
+              const audio = mode === 'audio'
+              const video = mode === 'video'
+              const webm = /\.webm$/i.test(file.name)
+              const label = video ? t('claude.videoAttachment') : audio ? t('claude.nativeAudio') : t('claude.pathOnly')
+              const hint = video ? t('claude.videoAttachmentHint') : ''
+              return (
+                <div key={file.path} className="claude-attachment-file" title={[file.path, hint].filter(Boolean).join('\n')}>
+                  {mode === 'file' ? <span className="claude-attachment-file-icon">&#128196;</span>
+                    : mode === 'reference' || (video && !webm)
+                      ? <span className={video ? 'codex-media-mode codex-video' : 'codex-media-mode'}>{label}</span>
+                    : (
+                      <button
+                        type="button"
+                        className="codex-media-mode"
+                        aria-pressed={audio}
+                        aria-label={t('claude.sendAsAudio') + ' · ' + file.name}
+                        title={audio
+                          ? t(webm ? 'claude.switchToVideo' : 'claude.switchToPath')
+                          : [hint, t('claude.sendAsAudio')].filter(Boolean).join('\n')}
+                        onClick={() => setAttachedFiles(files => files.map(f =>
+                          f.path === file.path ? { ...f, asAudio: !audio } : f
+                        ))}
+                      >
+                        {label}
+                      </button>
+                    )}
+                  <span className="claude-attachment-file-name">{file.name}</span>
+                  <button
+                    className="claude-attachment-remove"
+                    onClick={() => removeFile(file.path)}
+                    title={t('claude.removeFile')}
+                  >
+                    &times;
+                  </button>
+                </div>
+              )
+            })}
             {(attachedImages.length < MAX_IMAGES || attachedFiles.length < MAX_FILES) && (
               <button
                 className="claude-add-image-btn"
                 onClick={handleSelectAttachments}
-                title={t('claude.addImage')}
+                title={t('claude.attachFiles')}
               >
                 +
               </button>
@@ -5691,7 +5733,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             <span
               className="claude-status-btn"
               onClick={handleSelectAttachments}
-              title={t('claude.attachImages')}
+              title={t('claude.attachFiles')}
             >
               &#128206;
             </span>

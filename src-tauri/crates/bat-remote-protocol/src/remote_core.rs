@@ -452,6 +452,7 @@ fn legacy_v1_param_keys(channel: &str) -> Option<&'static [&'static str]> {
             "clientMessageId",
             "displayPrompt",
             "suppressUserEcho",
+            "audioPaths",
         ]),
         "claude:stop-session"
         | "claude:abort-session"
@@ -1353,6 +1354,7 @@ mod tests {
                     json!("user-1"),
                     json!("hi"),
                     json!(true),
+                    json!(["/host/clip.wav"]),
                 ]
             ),
             json!({
@@ -1363,6 +1365,7 @@ mod tests {
                 "clientMessageId": "user-1",
                 "displayPrompt": "hi",
                 "suppressUserEcho": true,
+                "audioPaths": ["/host/clip.wav"],
             })
         );
         // resume-session carries workspace identity in trailing positional

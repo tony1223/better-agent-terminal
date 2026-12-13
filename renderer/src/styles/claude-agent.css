@@ -2704,6 +2704,28 @@ button.claude-session-reload:disabled:hover {
   flex-shrink: 0;
 }
 
+.codex-media-mode {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: calc(var(--claude-font-size) - 2px);
+}
+
+button.codex-media-mode {
+  cursor: pointer;
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-primary);
+  padding: 1px 4px;
+}
+
+.codex-media-mode.codex-video,
+button.codex-media-mode[aria-pressed="true"],
+button.codex-media-mode:hover {
+  color: var(--accent-color);
+  border-color: currentColor;
+}
+
 .claude-attachment-file-icon {
   font-size: calc(var(--claude-font-size) - 1px);
   flex-shrink: 0;

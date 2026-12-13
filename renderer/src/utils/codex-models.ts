@@ -22,7 +22,7 @@ export const DEFAULT_CODEX_MODEL = 'gpt-6-sol'
 // Newer Codex models lead the picker. The GPT-6 family uses the same
 // 272K / 872K context presets.
 export const CODEX_MODELS: CodexModelInfo[] = [
-  { value: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', description: 'Flagship · complex coding, visual design, and research' },
+  { value: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', description: 'Native audio · video understanding via Codex' },
   { value: 'gpt-6.3-astra:272k', displayName: 'GPT-6.3 Astra (272K)', description: 'GPT-6.3 Astra · 272K context window' },
   { value: 'gpt-6.3-astra:872k', displayName: 'GPT-6.3 Astra (872K)', description: 'GPT-6.3 Astra · 872K context window' },
   { value: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', description: 'Most capable · complex, demanding work' },

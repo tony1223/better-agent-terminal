@@ -1814,8 +1814,8 @@ fn log_codex(app: &HostContext, session_id: &str, message: impl AsRef<str>) {
     );
 }
 
-fn make_user_message(session_id: &str, prompt: &str, image_count: usize) -> Value {
-    let suffix = if image_count > 0 {
+fn make_user_message(session_id: &str, prompt: &str, image_count: usize, audio_paths: &[String]) -> Value {
+    let mut suffix = if image_count > 0 {
         format!(
             "\n[{image_count} image{} attached]",
             if image_count > 1 { "s" } else { "" }
@@ -1823,6 +1823,13 @@ fn make_user_message(session_id: &str, prompt: &str, image_count: usize) -> Valu
     } else {
         String::new()
     };
+    if !audio_paths.is_empty() {
+        let names = audio_paths.iter()
+            .filter_map(|path| Path::new(path).file_name()?.to_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        suffix.push_str(&format!("\n[Audio: {names}]"));
+    }
     json!({
         "id": format!("user-{}", now_millis()),
         "sessionId": session_id,
@@ -2027,9 +2034,30 @@ fn cleanup_session_temp_images(session: &mut CodexSession) {
     cleanup_temp_images(std::mem::take(&mut session.temporary_image_paths));
 }
 
-fn build_turn_input(prompt: &str, images: Vec<String>) -> Result<(Value, Vec<PathBuf>), String> {
+fn validate_audio_paths(paths: &[String]) -> Result<(), String> {
+    // Match codex-rs/user-input's local media reader. Reject bad inputs here
+    // instead of letting Codex silently substitute a text placeholder.
+    for path in paths {
+        let file = Path::new(path);
+        let ext = file.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        if !matches!(ext.to_ascii_lowercase().as_str(), "wav" | "mp3" | "m4a" | "webm" | "ogg") {
+            return Err(format!("Unsupported audio format: {path}"));
+        }
+        if !file.is_absolute() || !file.is_file() {
+            return Err(format!("Audio file not found on the host: {path}"));
+        }
+        let size = fs::File::open(file).and_then(|f| f.metadata())
+            .map_err(|err| format!("Cannot read audio file {path}: {err}"))?.len();
+        if size == 0 || size > 50 * 1024 * 1024 {
+            return Err(format!("Audio must be non-empty and at most 50 MiB per file: {path}"));
+        }
+    }
+    Ok(())
+}
+
+fn build_turn_input(prompt: &str, images: Vec<String>, audio_paths: &[String]) -> Result<(Value, Vec<PathBuf>), String> {
     let mut temp_image_paths = Vec::new();
-    let mut items = Vec::with_capacity(images.len() + 1);
+    let mut items = Vec::with_capacity(images.len() + audio_paths.len() + 1);
     for image in images {
         match codex_image_input_item(&image, &mut temp_image_paths) {
             Ok(item) => items.push(item),
@@ -2038,6 +2066,10 @@ fn build_turn_input(prompt: &str, images: Vec<String>) -> Result<(Value, Vec<Pat
                 return Err(err);
             }
         }
+    }
+    // These are user files on the host, never part of temp image cleanup.
+    for path in audio_paths {
+        items.push(json!({ "type": "localAudio", "path": path }));
     }
     items.push(json!({ "type": "text", "text": prompt, "text_elements": [] }));
     Ok((Value::Array(items), temp_image_paths))
@@ -2318,21 +2350,15 @@ fn history_response_message_text(payload: &Value) -> String {
         .filter_map(|(index, block)| {
             let text = text_from_value(block);
             let trimmed = text.trim();
-            // Image attachments are bracketed by text labels in rollouts.
+            // Media attachments are bracketed by text labels in rollouts.
             // Legacy user_message events contain only the actual prompt.
-            let image_after = blocks
-                .get(index + 1)
-                .and_then(|block| block.get("type"))
-                .and_then(Value::as_str)
-                == Some("input_image");
-            let image_before = index
-                .checked_sub(1)
-                .and_then(|index| blocks.get(index))
-                .and_then(|block| block.get("type"))
-                .and_then(Value::as_str)
-                == Some("input_image");
-            if (image_after && trimmed.starts_with("<image "))
-                || (image_before && trimmed == "</image>")
+            let media_type = |i: usize| blocks.get(i)?.get("type")?.as_str();
+            let next = media_type(index + 1);
+            let prev = index.checked_sub(1).and_then(media_type);
+            if (next == Some("input_image") && trimmed.starts_with("<image "))
+                || (prev == Some("input_image") && trimmed == "</image>")
+                || (next == Some("input_audio") && trimmed.starts_with("<audio "))
+                || (prev == Some("input_audio") && trimmed == "</audio>")
             {
                 return None;
             }
@@ -3187,7 +3213,7 @@ impl CodexAppServerState {
         // Newer Codex models lead the picker; the GPT-6 family uses the same
         // 272K / 872K context presets.
         let mut models = vec![
-            json!({ "value": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra", "description": "Flagship - complex coding, visual design, and research", "source": "builtin" }),
+            json!({ "value": "gpt-6.3-astra", "displayName": "GPT-6.3 Astra", "description": "Native audio - video understanding via Codex", "source": "builtin", "inputModalities": ["text", "image", "audio"] }),
             json!({ "value": "gpt-6.3-astra:272k", "displayName": "GPT-6.3 Astra (272K)", "description": "GPT-6.3 Astra - 272K context window", "source": "builtin" }),
             json!({ "value": "gpt-6.3-astra:872k", "displayName": "GPT-6.3 Astra (872K)", "description": "GPT-6.3 Astra - 872K context window", "source": "builtin" }),
             json!({ "value": "gpt-6.2-astra", "displayName": "GPT-6.2 Astra", "description": "Most capable - complex, demanding work", "source": "builtin" }),
@@ -5320,7 +5346,7 @@ impl CodexAppServerState {
 
         if let Some(prompt) = options.get("prompt").and_then(Value::as_str) {
             if !prompt.trim().is_empty() {
-                self.send_message(app, session_id.clone(), prompt.to_string(), Vec::new())?;
+                self.send_message(app, session_id.clone(), prompt.to_string(), Vec::new(), Vec::new())?;
             }
         }
         Ok(json!({ "ok": true, "sessionId": session_id, "sdkSessionId": thread_id }))
@@ -5636,13 +5662,16 @@ impl CodexAppServerState {
         session_id: String,
         prompt: String,
         images: Vec<String>,
+        audio_paths: Vec<String>,
     ) -> Result<Value, BridgeError> {
         let owner = self.for_session(&session_id);
         if self.inner.reloading_sessions.lock().expect("codex reload lock").contains(&session_id) {
             return Err(bridge_error("Session is reloading; wait before sending a message"));
         }
         let image_count = images.len();
-        let prompt = if prompt.trim().is_empty() && !images.is_empty() {
+        let prompt = if prompt.trim().is_empty() && !audio_paths.is_empty() {
+            "Please analyze the attached media.".to_string()
+        } else if prompt.trim().is_empty() && !images.is_empty() {
             "Please analyze the attached image.".to_string()
         } else {
             prompt.trim().to_string()
@@ -5668,6 +5697,9 @@ impl CodexAppServerState {
             || self.inner.reloading_sessions.lock().expect("codex reload lock").contains(&session_id) {
             return Ok(json!({ "ok": false, "cancelled": true, "error": "Agent restarted; queued message cancelled" }));
         }
+        if let Err(error) = validate_audio_paths(&audio_paths) {
+            return Ok(json!({ "ok": false, "error": error }));
+        }
         // Freeze the preference before thread/process startup can block. A
         // checkbox change during startup still belongs to the following turn.
         let (fast_mode, fast_mode_epoch) = {
@@ -5677,7 +5709,7 @@ impl CodexAppServerState {
             session.turn_fast_mode = session.effective_fast_mode();
             (session.turn_fast_mode, session.fast_mode_epoch)
         };
-        let (input, mut temp_image_paths) = match build_turn_input(&prompt, images) {
+        let (input, mut temp_image_paths) = match build_turn_input(&prompt, images, &audio_paths) {
             Ok(input) => input,
             Err(err) => {
                 log_codex(
@@ -5727,6 +5759,12 @@ impl CodexAppServerState {
                     session.thread_id.as_deref().unwrap_or("none")
                 ),
             );
+            // Check the actual turn model after startup, in case it changed
+            // while the client was waiting for the thread to become ready.
+            if !audio_paths.is_empty() && codex_base_model(&session.model) != "gpt-6.3-astra" {
+                cleanup_temp_images(temp_image_paths);
+                return Ok(json!({ "ok": false, "error": "Select GPT-6.3 Astra to send native audio." }));
+            }
             let interrupted_turn = if let Some(turn_id) = session.active_turn_id.clone() {
                 let Some(thread_id) = session.thread_id.clone() else {
                     cleanup_temp_images(temp_image_paths);
@@ -5868,7 +5906,7 @@ impl CodexAppServerState {
                 "waiting_for_api",
                 "Still waiting for Codex API response.",
             );
-            let msg = make_user_message(&session_id, &prompt, image_count);
+            let msg = make_user_message(&session_id, &prompt, image_count, &audio_paths);
             session.messages.push(msg.clone());
             emit(app, "claude:message", &session_id, "message", msg);
             emit(
@@ -8816,6 +8854,7 @@ mod tests {
             .filter_map(|model| model.get("value").and_then(Value::as_str))
             .collect::<Vec<_>>();
         assert_eq!(values[0], "gpt-6.3-astra", "the latest Astra leads the picker");
+        assert_eq!(models[0]["inputModalities"], json!(["text", "image", "audio"]));
         for base in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
             assert!(values.contains(&base), "{base} missing");
             let k272 = format!("{base}:272k");
@@ -8834,10 +8873,45 @@ mod tests {
     }
 
     #[test]
+    fn codex_audio_uses_host_paths_and_survives_turn_cleanup() {
+        let path = env::temp_dir().join(format!("bat audio {}.WAV", std::process::id()));
+        let paths = vec![path.to_string_lossy().into_owned()];
+        fs::write(&path, b"").unwrap();
+        assert!(validate_audio_paths(&paths).is_err());
+        fs::write(&path, b"audio").unwrap();
+        validate_audio_paths(&paths).unwrap();
+        let (items, temps) = build_turn_input(
+            "Listen",
+            vec!["data:image/png;base64,aGVsbG8=".into()],
+            &paths,
+        ).unwrap();
+        assert_eq!(items[0]["type"], "localImage");
+        assert_eq!(items[1], json!({ "type": "localAudio", "path": paths[0] }));
+        assert_eq!(items[2]["text"], "Listen");
+        cleanup_temp_images(temps);
+        assert_eq!(fs::read(&path).unwrap(), b"audio");
+        fs::remove_file(path).unwrap();
+        assert!(validate_audio_paths(&paths).is_err());
+        assert!(validate_audio_paths(&["movie.mp4".into()]).unwrap_err().contains("format"));
+        assert!(supports_codex_fast_mode("gpt-6.3-astra:872k"));
+        assert_eq!(codex_context_window_for_model("gpt-6.3-astra"), GPT_6_CONTEXT_WINDOW_FALLBACK);
+    }
+
+    #[test]
+    fn codex_history_pairs_audio_rollouts_with_plain_user_messages() {
+        let content = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<audio name=[Audio #1] path=\"/tmp/test.wav\">"},{"type":"input_audio","audio_url":"data:audio/wav;base64,AAAA"},{"type":"input_text","text":"</audio>"},{"type":"input_text","text":"Listen"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Listen"}}"#;
+        let messages = codex_history_items_from_content("s", content);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"], "Listen");
+    }
+
+    #[test]
     fn codex_turn_input_converts_data_url_images_to_local_image_items() {
         let (input, temp_images) = build_turn_input(
             "describe this",
             vec!["data:image/png;base64,aGVsbG8=".to_string()],
+            &[],
         )
         .expect("turn input");
         let items = input.as_array().expect("input items");
@@ -8858,6 +8932,7 @@ mod tests {
         let (input, temp_images) = build_turn_input(
             "describe this",
             vec!["https://example.com/screenshot.png".to_string()],
+            &[],
         )
         .expect("turn input");
         assert!(temp_images.is_empty());
@@ -8883,7 +8958,7 @@ mod tests {
         assert!(state.stale_turn_notification("session-1", "turn/completed", &old_completion).is_none());
         let (_, images) = build_turn_input("new image", vec![
             "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jz1sAAAAASUVORK5CYII=".into(),
-        ]).unwrap();
+        ], &[]).unwrap();
         let image_path = images[0].clone();
         {
             let mut sessions = state.inner.sessions.lock().unwrap();

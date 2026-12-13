@@ -648,7 +648,7 @@ pub(crate) async fn resume_after_rate_limit(
         .send_message(
             session_id.to_string(),
             "Continue the interrupted task from where you stopped. (Automatically sent by BAT after the usage limit reset.)".to_string(),
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         )
         .await?;
     Ok(result.get("ok").and_then(Value::as_bool) != Some(false))
@@ -2867,6 +2867,7 @@ impl ClaudeRuntimeRouter {
         client_message_id: Option<String>,
         display_prompt: Option<String>,
         suppress_user_echo: Option<bool>,
+        audio_paths: Option<Vec<String>>,
     ) -> Result<Value, BridgeError> {
         crate::rate_limit_resume::cancel(&self.app, &session_id);
         if self.codex.is_owned(&session_id) {
@@ -2883,12 +2884,15 @@ impl ClaudeRuntimeRouter {
             let codex_prompt = prompt.clone();
             let codex_images = images.clone().unwrap_or_default();
             return crate::async_rt::spawn_blocking(move || {
-                codex.send_message(&codex_app, codex_session_id, codex_prompt, codex_images)
+                codex.send_message(&codex_app, codex_session_id, codex_prompt, codex_images, audio_paths.unwrap_or_default())
             })
             .await
             .map_err(|err| BridgeError {
                 message: format!("codex app-server send worker failed: {err}"),
             })?;
+        }
+        if audio_paths.is_some_and(|paths| !paths.is_empty()) {
+            return Err(BridgeError { message: "Native audio requires a running Codex session.".into() });
         }
         self.sidecar_call(
             "claude.sendMessage",
@@ -3735,6 +3739,7 @@ pub async fn claude_send_message(
     client_message_id: Option<String>,
     display_prompt: Option<String>,
     suppress_user_echo: Option<bool>,
+    audio_paths: Option<Vec<String>>,
 ) -> Result<Value, BridgeError> {
     claude_debug_log(
         &HostContext::from_app(app.clone()),
@@ -3759,6 +3764,7 @@ pub async fn claude_send_message(
             json!(client_message_id.clone()),
             json!(display_prompt.clone()),
             json!(suppress_user_echo),
+            json!(audio_paths.clone()),
         ],
         SESSION_TIMEOUT,
     )
@@ -3781,6 +3787,7 @@ pub async fn claude_send_message(
             client_message_id,
             display_prompt,
             suppress_user_echo,
+            audio_paths,
         )
         .await
 }

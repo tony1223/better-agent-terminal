@@ -544,6 +544,7 @@ async function run() {
     await mod.host.claude.sendMessage('s-1', 'hello')
     // sendMessage's optional images + autoCompactWindow are passed through.
     await mod.host.claude.sendMessage('s-1', 'with images', ['/img.png'], 4000)
+    await mod.host.claude.sendMessage('s-1', 'listen', ['/img.png'], undefined, { audioPaths: ['/host/audio.wav'] })
     assert.deepEqual(await mod.host.claude.stopSession('s-1'), { ok: true, existed: true })
     await mod.host.claude.abortSession('s-1')
     assert.equal(await mod.host.claude.stopTask('s-1', 'task-1'), true)
@@ -741,7 +742,7 @@ async function run() {
       && Array.isArray((call.args as { args?: unknown[] } | undefined)?.args)
       && String((call.args as { args: unknown[] }).args[0]).startsWith('[tauri:claude.sendMessage]')
     )
-    assert.equal(sendMessageLogs.length, 4, 'sendMessage should log start/end for both calls')
+    assert.equal(sendMessageLogs.length, 6, 'sendMessage should log start/end for all three calls')
     const stableInvokeCalls = stripBestEffortDebugModeCall(
       invokeCalls.filter(call => !sendMessageLogs.includes(call))
     )
@@ -875,6 +876,7 @@ async function run() {
       { cmd: 'claude_start_session', args: { sessionId: 's-1', options: { cwd: '/x' } } },
       { cmd: 'claude_send_message', args: { sessionId: 's-1', prompt: 'hello', images: undefined, autoCompactWindow: undefined, clientMessageId: undefined, displayPrompt: undefined, suppressUserEcho: undefined } },
       { cmd: 'claude_send_message', args: { sessionId: 's-1', prompt: 'with images', images: ['/img.png'], autoCompactWindow: 4000, clientMessageId: undefined, displayPrompt: undefined, suppressUserEcho: undefined } },
+      { cmd: 'claude_send_message', args: { sessionId: 's-1', prompt: 'listen', images: ['/img.png'], audioPaths: ['/host/audio.wav'], autoCompactWindow: undefined, clientMessageId: undefined, displayPrompt: undefined, suppressUserEcho: undefined } },
       { cmd: 'claude_stop_session', args: { sessionId: 's-1' } },
       { cmd: 'claude_abort_session', args: { sessionId: 's-1' } },
       { cmd: 'claude_stop_task', args: { sessionId: 's-1', taskId: 'task-1' } },

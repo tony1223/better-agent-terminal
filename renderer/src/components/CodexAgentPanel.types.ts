@@ -34,6 +34,7 @@ export interface SessionMeta {
 
 export interface ModelInfo {
   value: string
+  inputModalities?: string[]
   displayName: string
   description: string
   source?: 'builtin' | 'sdk'
@@ -108,9 +109,6 @@ export interface AttachedImage {
   dataUrl: string
 }
 
-export interface AttachedFile {
-  path: string
-  name: string
-}
+export type { CodexAttachment as AttachedFile } from '../utils/codex-attachments'
 
 export type MessageItem = ClaudeMessage | ClaudeToolCall
