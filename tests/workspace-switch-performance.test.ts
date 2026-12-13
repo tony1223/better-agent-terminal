@@ -4,6 +4,7 @@ import {
   createPanelActivation,
 } from '../renderer/src/utils/panel-activation.ts'
 import { touchBoundedLru } from '../renderer/src/utils/bounded-lru.ts'
+import { createBatchedString } from '../renderer/src/utils/use-raf-batched-string.ts'
 import {
   rememberMountedWorkspace,
   shouldKeepTerminalPanelMounted,
@@ -59,6 +60,80 @@ assert.deepEqual(
 )
 unbindFirst()
 unbindSecond()
+
+// Exercise the same store the panels use. A final IPC message can arrive
+// between stream deltas and the paint that would have displayed them.
+function testStreamFrames() {
+  const originalRequest = globalThis.requestAnimationFrame
+  const originalCancel = globalThis.cancelAnimationFrame
+  const frames = new Map<number, FrameRequestCallback>()
+  let nextId = 0
+  globalThis.requestAnimationFrame = callback => {
+    frames.set(++nextId, callback)
+    return nextId
+  }
+  globalThis.cancelAnimationFrame = id => { frames.delete(id) }
+  function paint() {
+    assert.equal(frames.size, 1, 'each burst should schedule exactly one frame')
+    const callbacks = [...frames.values()]
+    frames.clear()
+    callbacks[0](0)
+    assert.equal(frames.size, 0, 'publishing should not start an idle frame loop')
+  }
+  try {
+    const panel = createPanelActivation(true)
+    const stream = createBatchedString('', panel)
+    const snapshots: string[] = []
+    const record = () => snapshots.push(stream.getSnapshot())
+    const unbind = stream.bind()
+    const stop = stream.subscribe(record)
+
+    for (let i = 0; i < 1000; ++i) stream.append('a')
+    const first = 'a'.repeat(1000)
+    assert.equal(stream.peek(), first)
+    assert.equal(stream.hasContent(), false)
+    paint()
+    assert.deepEqual(snapshots, [first])
+    assert.equal(stream.hasContent(), true)
+
+    stream.append('b')
+    panel.set(false)
+    for (let i = 0; i < 1000; ++i) stream.append('c')
+    const latest = first + 'b' + 'c'.repeat(1000)
+    assert.equal(frames.size, 0, 'switching away should cancel queued rendering')
+    assert.equal(stream.getSnapshot(), first)
+    assert.equal(stream.peek(), latest, 'background deltas must remain available for final messages')
+    panel.set(true)
+    paint()
+    assert.deepEqual(snapshots, [first, latest])
+
+    stream.append('pending')
+    stream.reset('')
+    assert.equal(frames.size, 0, 'a final message must cancel stale partial text')
+    assert.equal(stream.peek(), '')
+    assert.deepEqual(snapshots, [first, latest, ''])
+    panel.set(false)
+    stream.append('hidden turn')
+    stream.reset('')
+    panel.set(true)
+    assert.equal(frames.size, 0, 'a completed background turn must stay cleared')
+
+    stream.append('new turn')
+    stop()
+    unbind()
+    assert.equal(frames.size, 0)
+    const rebind = stream.bind()
+    const resubscribe = stream.subscribe(record)
+    paint()
+    assert.deepEqual(snapshots, [first, latest, '', 'new turn'])
+    resubscribe()
+    rebind()
+  } finally {
+    globalThis.requestAnimationFrame = originalRequest
+    globalThis.cancelAnimationFrame = originalCancel
+  }
+}
+testStreamFrames()
 
 let mountedWorkspaces = new Set<string>()
 mountedWorkspaces = rememberMountedWorkspace(mountedWorkspaces, 'one')

@@ -8,6 +8,7 @@
 //     lifecycle progress text and the subagent's last streaming line.
 // Pure presentational component; the panel owns tree building and state.
 import { useState } from 'react'
+import { TaskElapsed, type AgentClock } from './AgentLiveOutput'
 import type { TFunction } from 'i18next'
 import {
   formatAgentNodeElapsed,
@@ -17,6 +18,7 @@ import {
 } from '../lib/agent-task-tree'
 
 export interface AgentActivityTreeProps {
+  clock: AgentClock
   roots: AgentTaskNode[]
   summary: AgentTreeSummary
   expanded: boolean
@@ -35,7 +37,7 @@ function statusGlyph(status: AgentTaskNode['status']): JSX.Element {
 }
 
 export function AgentActivityTree({
-  roots, summary, expanded, onToggleExpanded, onHide,
+  clock, roots, summary, expanded, onToggleExpanded, onHide,
   streamingText, onOpenTask, onStopTask, t,
 }: AgentActivityTreeProps) {
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set())
@@ -104,7 +106,7 @@ export function AgentActivityTree({
               {progressDesc && !isStalled && <span className="claude-active-task-progress">{progressDesc}</span>}
               {!progressDesc && liveLine && <span className="claude-active-task-progress">{liveLine}</span>}
               {isStalled && <span className="claude-active-task-stalled">{t('claude.stalled')}</span>}
-              {node.timestamp > 0 && <span className="claude-active-task-time">{formatAgentNodeElapsed(node, Date.now())}</span>}
+              {node.timestamp > 0 && <span className="claude-active-task-time"><TaskElapsed clock={clock} timestamp={node.timestamp} /></span>}
               {node.isBackground && <span className="claude-task-tag">{t('claude.bg')}</span>}
               <button className="claude-task-stop-btn" onClick={(e) => { e.stopPropagation(); onStopTask(node.id) }}>Stop</button>
             </div>
@@ -123,7 +125,9 @@ export function AgentActivityTree({
     const isStalled = rawProgress.startsWith('[stalled]')
     const progressDesc = rawProgress.trim() === node.label.trim() ? '' : rawProgress
     const liveLine = node.status === 'running' ? lastStreamLine(streamingText.get(node.id)) : ''
-    const elapsed = formatAgentNodeElapsed(node, Date.now())
+    const elapsed = node.status === 'running' && node.timestamp > 0
+      ? <TaskElapsed clock={clock} timestamp={node.timestamp} />
+      : formatAgentNodeElapsed(node, Date.now())
     return (
       <div key={node.id} className="claude-agent-tree-node">
         <div

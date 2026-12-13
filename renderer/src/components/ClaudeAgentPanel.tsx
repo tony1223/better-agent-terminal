@@ -7,7 +7,6 @@ import { describePendingAction } from '../utils/attention'
 import { flushSync } from 'react-dom'
 import { v4 as uuidv4 } from 'uuid'
 import { useTranslation } from 'react-i18next'
-import type { TFunction } from 'i18next'
 import type { ClaudeMessage, ClaudeSessionState, ClaudeToolCall } from '../types/claude-agent'
 import { isToolCall, normalizeMessageItem, normalizeMessageItems } from '../types/claude-agent'
 import type { CodexApprovalPolicy, CodexSandboxMode } from '../types'
@@ -45,7 +44,8 @@ import { createToolRenderCache, getOrComputeToolRender, pruneToolRenderCache } f
 import { useBatchedSubagentStreams } from '../utils/use-batched-subagent-streams'
 import { AgentFastModeCheckbox } from './AgentFastModeCheckbox'
 import { useRafBatchedString } from '../utils/use-raf-batched-string'
-import { translateRuntimeMessage } from '../utils/runtime-status-message'
+import { useAgentGitBranch } from '../utils/use-agent-git-branch'
+import { AgentLiveOutput, AgentTurnStatus, TaskElapsed, useAgentClock } from './AgentLiveOutput'
 import { agentSendResultError, isMissingSessionCwdError } from '../utils/agent-send-recovery'
 import { dispatchWorkerCommand, parseWorkerSlashCommand } from '../utils/worker-command'
 import { BAT_FAST_SLASH_COMMAND, executeBatFastCommand, parseBatFastCommand } from '../utils/fast-mode-command'
@@ -57,7 +57,7 @@ import { buildAskUserQnA, formatAskUserPrompt, normalizePendingAskUser, summariz
 import { AgentAskUserQnA } from './AgentAskUserQnA'
 import { AgentActivityTree } from './AgentActivityTree'
 import { buildAgentTaskTree, findAgentNode, formatAgentNodeElapsed, summarizeAgentTree, terminateLifecycleEntries, type TaskLifecycle } from '../lib/agent-task-tree'
-import { bindPanelActiveEvent, usePanelActivation, usePanelActiveEffect, type PanelActivation } from '../utils/panel-activation'
+import { bindPanelActiveEvent, usePanelActivation, usePanelActiveEffect, usePanelVisibleEffect, type PanelActivation } from '../utils/panel-activation'
 import { prepareFilePickerResults, type FilePickerSearchEntry } from '../utils/file-picker-search'
 import { buildTranscriptHandoffPrompt, codexPermissionsForClaudeHandoff, type TranscriptSnapshot } from '../utils/agent-context-transfer'
 
@@ -149,30 +149,6 @@ function isSendMessageTimeout(message: string): boolean {
 // surfacing the raw "remote.invoke: not connected to remote server" string.
 function isRemoteDisconnectedError(message: string): boolean {
   return /not connected to remote server|remote\.invoke: connection closed/i.test(message)
-}
-
-function runtimeWaitingMessage(t: TFunction, meta: SessionMeta | null, isStreaming: boolean, now: number): string | null {
-  if (!isStreaming || !meta?.runtimeStatus) return null
-  const startedAt = typeof meta.runtimeStatusStartedAt === 'number' ? meta.runtimeStatusStartedAt : now
-  const elapsedMs = Math.max(0, now - startedAt)
-  const elapsed = elapsedMs >= 1000 ? ` (${Math.floor(elapsedMs / 1000)}s)` : ''
-  const translated = translateRuntimeMessage(t, meta.runtimeMessage)
-  if (meta.runtimeStatus === 'compacting') {
-    return `${translated || t('claude.runtimeStatus.compacting')}${elapsed}`
-  }
-  if (meta.runtimeStatus === 'waiting_for_api' && elapsedMs >= 8000) {
-    return `${translated || t('claude.runtimeStatus.waiting')}${elapsed}`
-  }
-  if (meta.runtimeStatus === 'starting' && elapsedMs >= 8000) {
-    return `${translated || t('claude.runtimeStatus.preparing')}${elapsed}`
-  }
-  if (meta.runtimeStatus === 'queued') {
-    return `${translated || t('claude.runtimeStatus.queued')}${elapsed}`
-  }
-  if (meta.runtimeStatus === 'reconnecting') {
-    return `${translated || t('claude.runtimeStatus.reconnecting')}${elapsed}`
-  }
-  return null
 }
 
 interface PendingPermission {
@@ -345,14 +321,8 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   )
   const inputValueRef = useRef('')
   const [isStreaming, setIsStreaming] = useState(false)
-  const [runtimeWaitNow, setRuntimeWaitNow] = useState(() => Date.now())
   const [isInterrupted, setIsInterrupted] = useState(false)
-  // Turn liveness: when the turn started, when the LAST event (message, tool,
-  // stream delta, status) arrived, and a 1s ticker that drives the elapsed /
-  // quiet-time display. Answers "is the agent actually still doing anything?"
-  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null)
   const lastAgentEventAtRef = useRef<number>(Date.now())
-  const [turnNow, setTurnNow] = useState(() => Date.now())
   // Bumped on every host event and local turn-state change, so an in-flight
   // host resync (resyncWithHost) can tell its snapshot went stale meanwhile.
   const hostEventSeqRef = useRef(0)
@@ -365,11 +335,8 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   const lastEscRef = useRef(0)
   const streamingTextStore = useRafBatchedString('', { activation })
   const streamingThinkingStore = useRafBatchedString('', { activation })
-  const streamingText = streamingTextStore.value
-  const streamingThinking = streamingThinkingStore.value
   const setStreamingText = streamingTextStore.reset
   const setStreamingThinking = streamingThinkingStore.reset
-  const [showThinking, setShowThinking] = useState(false)
   const [expandedTools, setExpandedTools] = useState<Set<string>>(new Set())
   const [autoExpandThinking, setAutoExpandThinking] = useState(false)
   const [sessionMeta, setSessionMeta] = useState<SessionMeta | null>(() => {
@@ -450,7 +417,6 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([])
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([])
   const [isDragOver, setIsDragOver] = useState(false)
-  const [gitBranch, setGitBranch] = useState<string | null>(null)
   const [showResumeList, setShowResumeList] = useState(false)
   const [resumeSessions, setResumeSessions] = useState<SessionSummary[]>([])
   const [resumeLoading, setResumeLoading] = useState(false)
@@ -626,49 +592,11 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   const [filePickerLoading, setFilePickerLoading] = useState(false)
   const [filePickerError, setFilePickerError] = useState<string | null>(null)
   const filePickerSearchRequestRef = useRef(0)
-  const runtimeWaitMessage = useMemo(
-    () => runtimeWaitingMessage(t, sessionMeta, isStreaming, runtimeWaitNow),
-    [t, sessionMeta, isStreaming, runtimeWaitNow],
-  )
-  const runRuntimeWaitTicker = useCallback(() => {
-    if (!isStreaming || !sessionMeta?.runtimeStatus) return
-    setRuntimeWaitNow(Date.now())
-    const timer = window.setInterval(() => setRuntimeWaitNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [isStreaming, sessionMeta?.runtimeStatus, sessionMeta?.runtimeStatusStartedAt])
-  usePanelActiveEffect(activation, runRuntimeWaitTicker)
-  // Track turn start + tick once a second while a turn is in flight so the
-  // elapsed / quiet-time readouts stay current.
+  const awaitingUser = !!(pendingPermission || pendingQuestion)
   useEffect(() => {
     hostEventSeqRef.current += 1
-    if (isStreaming) {
-      setTurnStartedAt(Date.now())
-      lastAgentEventAtRef.current = Date.now()
-      setTurnNow(Date.now())
-      return
-    }
-    setTurnStartedAt(null)
+    if (isStreaming) lastAgentEventAtRef.current = Date.now()
   }, [isStreaming])
-  const runTurnTicker = useCallback(() => {
-    if (!isStreaming) return
-    setTurnNow(Date.now())
-    const timer = window.setInterval(() => setTurnNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [isStreaming])
-  usePanelActiveEffect(activation, runTurnTicker)
-  const TURN_QUIET_WARN_SEC = 30
-  // While a permission prompt or ask-user question is pending, the agent is
-  // legitimately blocked waiting on the user — not stalled. Freeze the quiet
-  // timer (so it doesn't keep counting "no new events" while we wait) and
-  // suppress the stall warning until the user answers.
-  const awaitingUser = !!(pendingPermission || pendingQuestion)
-  const turnElapsedSec = isStreaming && turnStartedAt
-    ? Math.max(0, Math.floor((turnNow - turnStartedAt) / 1000))
-    : 0
-  const turnQuietSec = isStreaming && !awaitingUser
-    ? Math.max(0, Math.floor((turnNow - lastAgentEventAtRef.current) / 1000))
-    : 0
-  const turnStalled = isStreaming && !awaitingUser && turnQuietSec >= TURN_QUIET_WARN_SEC
   // Reset the quiet clock when the user finishes answering so the next turn
   // segment isn't instantly flagged as stalled by the time spent waiting.
   useEffect(() => {
@@ -770,7 +698,6 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // turn's 'interrupted' turn-end does not flip the UI back to a stopped state.
   const bargeInPendingRef = useRef(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
-  const streamingThinkingRef = useRef<HTMLPreElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -822,6 +749,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // again — the panel reads as frozen on older output while the turn is still
   // streaming. Keep re-scrolling until the measurement stops moving instead.
   const scrollToBottomAfterRender = useCallback(() => {
+    if (!activation.current) return
     if (scrollSettleRafRef.current !== null) cancelAnimationFrame(scrollSettleRafRef.current)
     let frames = 0
     let stableFrames = 0
@@ -839,7 +767,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       scrollSettleRafRef.current = requestAnimationFrame(settle)
     }
     scrollSettleRafRef.current = requestAnimationFrame(settle)
-  }, [scrollToBottomNow])
+  }, [activation, scrollToBottomNow])
 
   // The jump-to-bottom button has the furthest to travel — every row between
   // here and the tail is unmeasured — so it needs the same convergence.
@@ -991,20 +919,18 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   }, [activation])
 
 
-  // Only auto-scroll if user hasn't scrolled up
-  useEffect(() => {
-    if (followOutputRef.current) {
-      scrollToBottomAfterRender()
+  const followOutput = useCallback(() => {
+    if (followOutputRef.current) scrollToBottomAfterRender()
+  }, [scrollToBottomAfterRender])
+  useEffect(followOutput, [messages, followOutput])
+  // Let hidden panels accumulate output without measuring a hidden timeline.
+  usePanelActiveEffect(activation, useCallback(() => {
+    followOutput()
+    return () => {
+      if (scrollSettleRafRef.current !== null) cancelAnimationFrame(scrollSettleRafRef.current)
+      scrollSettleRafRef.current = null
     }
-  }, [messages, scrollToBottomAfterRender, streamingText, streamingThinking])
-
-  // Auto-scroll streaming thinking <pre> to bottom so latest content is visible
-  useEffect(() => {
-    const el = streamingThinkingRef.current
-    if (el && showThinking) {
-      el.scrollTop = el.scrollHeight
-    }
-  }, [streamingThinking, showThinking])
+  }, [followOutput]))
 
   // Combine archived + live messages for rendering and scanning. Deduped:
   // the live window's head is usually already in the archive, and archives
@@ -1163,14 +1089,15 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       prev, life => life.id === id || life.toolUseId === id, 'killed'))
   }, [sessionId])
 
-  // Tick counter to force re-render for elapsed time display
-  const [, setElapsedTick] = useState(0)
-  const runAgentTreeTicker = useCallback(() => {
-    if (agentTreeSummary.running === 0) return
-    const interval = setInterval(() => setElapsedTick(t => t + 1), 1000)
-    return () => clearInterval(interval)
-  }, [agentTreeSummary.running])
-  usePanelActiveEffect(activation, runAgentTreeTicker)
+  const clock = useAgentClock(activation, isStreaming, agentTreeSummary.running > 0)
+  const live = {
+    text: streamingTextStore,
+    thinking: streamingThinkingStore,
+    clock,
+    lastEvent: lastAgentEventAtRef,
+    awaitingUser,
+    meta: sessionMeta,
+  }
 
   // A hidden tree resurfaces (as the collapsed bar) when new agents start.
   useEffect(() => {
@@ -1783,7 +1710,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         // Extended-thinking heartbeats arrive as empty-content stream events
         // every ~1-1.5s even when the model is producing nothing visible for
         // minutes at a stretch. Only count real text/thinking content as
-        // "activity" so the quiet-turn timer (turnQuietSec/turnStalled below)
+        // "activity" so the quiet-turn timer
         // can actually detect a long silent-thinking stretch instead of being
         // reset by heartbeat noise.
         if (d.text || d.thinking) noteAgentEvent()
@@ -2777,31 +2704,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
     }
   }, [sessionId, sessionMeta?.sdkSessionId, availableModels.length, isCodexSession])
 
-  // Fetch git branch while active and keep it fresh when the branch changes
-  // outside the running renderer session.
-  const watchActiveGitBranch = useCallback(() => {
-    let disposed = false
-    const refreshGitBranch = () => {
-      host.git.getBranch(cwd)
-        .then(branch => { if (!disposed) setGitBranch(branch) })
-        .catch(() => { if (!disposed) setGitBranch(null) })
-    }
-    refreshGitBranch()
-    const interval = window.setInterval(refreshGitBranch, 5000)
-    const handleFocus = () => refreshGitBranch()
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') refreshGitBranch()
-    }
-    window.addEventListener('focus', handleFocus)
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-    return () => {
-      disposed = true
-      window.clearInterval(interval)
-      window.removeEventListener('focus', handleFocus)
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-    }
-  }, [cwd])
-  usePanelActiveEffect(activation, watchActiveGitBranch)
+  const gitBranch = useAgentGitBranch(activation, cwd, statuslineConfig.some(item => item.id === 'gitBranch' && item.visible))
 
   // Resolve the Task/Agent tool_use block behind a task detail view. Nested
   // subagents never reach `allMessages` — they live in their parent's bucket —
@@ -2863,7 +2766,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   }, [taskModal?.taskId, taskModalNode?.status]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Cache alarm timer — update every 30s, only show after 1min idle
-  useEffect(() => {
+  usePanelVisibleEffect(activation, useCallback(() => {
     if (!cacheAlarmEnabled) {
       setCacheCountdown(null)
       return
@@ -2880,7 +2783,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
     tick()
     const id = setInterval(tick, 30_000)
     return () => clearInterval(id)
-  }, [cacheAlarmEnabled])
+  }, [cacheAlarmEnabled]))
 
   // Subscribe to global Claude usage from workspace store
   useEffect(() => {
@@ -4850,7 +4753,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
                 {Boolean(item.input.subagent_type) && <span className="claude-tool-badge">{String(item.input.subagent_type)}</span>}
                 {desc && <span className="claude-tool-desc">{desc}</span>}
                 {item.status === 'running' && item.timestamp > 0 && (
-                  <span className="claude-task-tag claude-task-elapsed">{formatElapsed(item.timestamp)}</span>
+                  <span className="claude-task-tag claude-task-elapsed"><TaskElapsed clock={clock} timestamp={item.timestamp} /></span>
                 )}
                 <button className="claude-subagent-log-btn" onClick={(e) => {
                   e.stopPropagation()
@@ -5483,6 +5386,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       )}
       {agentTreeSummary.total > 0 && agentTreeView !== 'hidden' && (
         <AgentActivityTree
+          clock={clock}
           roots={agentTree}
           summary={agentTreeSummary}
           expanded={agentTreeView === 'tree'}
@@ -5564,47 +5468,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
               return <Fragment key={item.id || `msg-${i}`}>{archiveGap}{divider}{unseen}{renderMessage(item, i)}</Fragment>
             },
           )}
-          {isStreaming && !streamingText && (!streamingThinking || !showThinkingMsg) && (
-            <div className="tl-item">
-              <div className="tl-dot dot-thinking" />
-              <div className={`tl-content claude-thinking${turnStalled ? ' claude-thinking-stalled' : ''}`}>
-                <span className="claude-thinking-text">
-                  {turnStalled
-                    ? t('claude.turnQuiet', { quiet: turnQuietSec, elapsed: turnElapsedSec })
-                    : (runtimeWaitMessage || t('claude.thinking'))}
-                </span>
-                {!turnStalled && <span className="claude-thinking-dots"><span>.</span><span>.</span><span>.</span></span>}
-                {!turnStalled && turnElapsedSec >= 3 && (
-                  <span className="claude-thinking-elapsed">{turnElapsedSec}s</span>
-                )}
-              </div>
-            </div>
-          )}
-          {streamingThinking && showThinkingMsg && (
-            <div className="tl-item">
-              <div className="tl-dot dot-thinking" />
-              <div className="tl-content claude-thinking-block">
-                <div
-                  className="claude-thinking-toggle"
-                  onClick={() => setShowThinking(prev => !prev)}
-                >
-                  <span className={`claude-tool-chevron ${showThinking ? 'expanded' : ''}`}>&#9654;</span>
-                  <span className="claude-thinking-label">{t('claude.thinking')}{isStreaming && streamingThinking && !streamingText ? '...' : ''}</span>
-                </div>
-                {showThinking && (
-                  <pre ref={streamingThinkingRef} className="claude-thinking-content">{streamingThinking}</pre>
-                )}
-              </div>
-            </div>
-          )}
-          {streamingText && (
-            <div className="tl-item">
-              <div className="tl-dot dot-assistant" />
-              <div className="tl-content claude-message-assistant">
-                <div className="claude-markdown"><LinkedText text={streamingText} /><span className="claude-cursor">|</span></div>
-              </div>
-            </div>
-          )}
+          <AgentLiveOutput live={live} showThinkingMsg={showThinkingMsg} onOutput={followOutput} />
           {interruptedSummary && !isStreaming && (
             <InterruptedTurnCard
               summary={interruptedSummary}
@@ -6122,25 +5986,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         className={`claude-input-area${isDragOver ? ' drag-over' : ''}`}
         style={pendingPermission || pendingQuestion || showResumeList || showModelList ? { display: 'none' } : undefined}
       >
-        {/* Always-visible turn status: the in-list "Thinking" row scrolls away
-            and disappears once content streams; this strip answers "is the
-            agent still doing anything?" from anywhere in the conversation. */}
-        {isStreaming && (
-          <div className={`claude-turn-status${turnStalled ? ' stalled' : ''}`}>
-            <span className="claude-turn-status-dot" />
-            <span className="claude-turn-status-text">
-              {turnStalled
-                ? t('claude.turnQuiet', { quiet: turnQuietSec, elapsed: turnElapsedSec })
-                : `${runtimeWaitMessage
-                  || (streamingText
-                    ? t('claude.turnResponding')
-                    : streamingThinking
-                      ? t('claude.thinking')
-                      : t('claude.turnWorking'))} · ${turnElapsedSec}s`}
-            </span>
-            <span className="claude-turn-status-hint">{t('claude.turnStopHint')}</span>
-          </div>
-        )}
+        {isStreaming && <AgentTurnStatus live={live} />}
         {/* Prompt suggestion chip */}
         {promptSuggestion && !isStreaming && (
           <div className="claude-prompt-suggestion" onClick={() => {
@@ -6725,6 +6571,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         const taskTool = findTaskToolCall(taskModal.taskId)
         const node = taskModalNode
         const isRunning = node ? node.status === 'running' : taskTool?.status === 'running'
+        const taskStartedAt = node?.timestamp || taskTool?.timestamp
         const subagentType = taskModal.subagentType || node?.subagentType
         const elapsed = node
           ? formatAgentNodeElapsed(node, Date.now())
@@ -6752,7 +6599,9 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
                 <span className="claude-plan-modal-title">{taskModal.label}</span>
                 <span className="claude-subagent-meta">
                   {t('claude.messages', { count: taskMsgs.length })}
-                  {elapsed ? ` · ${elapsed}` : ''}
+                  {isRunning && taskStartedAt
+                    ? <> · <TaskElapsed clock={clock} timestamp={taskStartedAt} /></>
+                    : elapsed ? ' · ' + elapsed : ''}
                 </span>
                 <button className="claude-plan-modal-close" onClick={() => setTaskModal(null)}>&times;</button>
               </div>

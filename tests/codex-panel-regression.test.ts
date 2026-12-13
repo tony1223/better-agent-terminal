@@ -50,6 +50,7 @@ async function main() {
   }
 
   const source = await readFile('renderer/src/components/CodexAgentPanel.tsx', 'utf8')
+  const liveSource = await readFile('renderer/src/components/AgentLiveOutput.tsx', 'utf8')
   const claudeSource = await readFile('renderer/src/components/ClaudeAgentPanel.tsx', 'utf8')
   const messageSkipSource = await readFile('renderer/src/components/messageSkip.tsx', 'utf8')
   const timelineCss = await readFile('renderer/src/styles/claude-agent.css', 'utf8')
@@ -255,12 +256,12 @@ async function main() {
     'Completed Codex reasoning should not render as raw preformatted Markdown',
   )
   assert.equal(
-    (source.match(/<ReasoningSummary/g) || []).length >= 3,
+    (source.match(/<ReasoningSummary/g) || []).length >= 2 && liveSource.includes('<ReasoningSummary') && source.includes('reasoningCwd={markdownCwd}'),
     true,
     'Completed, streaming, and subagent Codex reasoning should share ReasoningSummary rendering',
   )
   assert.equal(
-    (source.match(/t\('claude\.reasoningSummary'\)/g) || []).length >= 2,
+    source.includes("t('claude.reasoningSummary')") && liveSource.includes("t('claude.reasoningSummary')"),
     true,
     'Completed and streaming Codex reasoning should be labelled as a summary, not raw thinking',
   )
@@ -288,6 +289,12 @@ async function main() {
     assert.ok(translations.claude.reasoningSummary, `${locale} should label Codex reasoning summaries explicitly`)
   }
   for (const [name, panelSource] of [['Codex', source], ['Claude', claudeSource]] as const) {
+    assert.match(panelSource, /<AgentLiveOutput\b/, `${name} should isolate streaming updates from the message history`)
+    assert.doesNotMatch(
+      panelSource,
+      /streaming(?:Text|Thinking)Store\.(?:value|getSnapshot|subscribe)\b/,
+      `${name} history should not subscribe to every stream frame`,
+    )
     assert.match(
       panelSource,
       /const bottom = Math\.max\(0, el\.scrollHeight - el\.clientHeight\)[\s\S]*el\.scrollTop = bottom[\s\S]*el\.scrollTo\(\{ top: bottom, behavior: 'auto' \}\)/,

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
 
 type ActiveEffectCleanup = void | (() => void)
 type ActiveListener = (active: boolean) => void
@@ -94,4 +94,22 @@ export function usePanelActiveEffect(
       cleanup?.()
     }
   }, [activation, effect])
+}
+
+// Visual timers and polling have no work while the WebView is hidden. Keep
+// ownership, IPC and other non-visual effects on the original activation.
+export function usePanelVisibleEffect(activation: PanelActivation, effect: () => ActiveEffectCleanup): void {
+  usePanelActiveEffect(activation, useCallback(() => {
+    let cleanup: ActiveEffectCleanup
+    const update = () => {
+      cleanup?.()
+      cleanup = document.hidden ? undefined : effect()
+    }
+    update()
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      document.removeEventListener('visibilitychange', update)
+      cleanup?.()
+    }
+  }, [effect]))
 }

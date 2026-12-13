@@ -63,38 +63,51 @@ function installVisualViewportVars(): void {
 // could not otherwise see in the log).
 function installRenderWatchdog(): void {
   const STALL_MS = 5000
-  let lastRaf = Date.now()
+  let pending: number | null = null
+  let timer: number | undefined
+  let requestedAt = 0
   let stalled = false
 
   const tick = () => {
+    pending = null
     const now = Date.now()
     if (stalled) {
-      dlog(`[render-watchdog] rAF resumed after ${now - lastRaf}ms gap (visibility=${document.visibilityState})`)
+      dlog(`[render-watchdog] rAF resumed after ${now - requestedAt}ms gap (visibility=${document.visibilityState})`)
       stalled = false
     }
-    lastRaf = now
-    window.requestAnimationFrame(tick)
   }
-  window.requestAnimationFrame(tick)
 
-  window.setInterval(() => {
-    // Hidden/minimized windows legitimately throttle rAF to ~0 — not a stall.
+  // A single outstanding probe is sufficient. A permanent animation loop
+  // wakes an otherwise idle WebView at the display refresh rate.
+  const probe = () => {
     if (document.visibilityState !== 'visible') return
-    const gap = Date.now() - lastRaf
+    if (pending === null) {
+      requestedAt = Date.now()
+      pending = window.requestAnimationFrame(tick)
+      return
+    }
+    const gap = Date.now() - requestedAt
     if (gap >= STALL_MS && !stalled) {
       stalled = true
       dlog(`[render-watchdog] rAF stalled ${gap}ms while visible (hasFocus=${document.hasFocus()}) — likely WebView2 paint stall`)
     }
-  }, 2000)
+  }
+  const watchWhileVisible = () => {
+    window.clearInterval(timer)
+    if (pending !== null) window.cancelAnimationFrame(pending)
+    pending = null
+    stalled = false
+    if (document.visibilityState !== 'visible') return
+    probe()
+    timer = window.setInterval(probe, 1000)
+  }
+  watchWhileVisible()
 
   // Occlusion/restore is the usual trigger; log transitions so a stall can be
   // correlated with the window being minimised/occluded and brought back.
   document.addEventListener('visibilitychange', () => {
     dlog(`[render-watchdog] visibility=${document.visibilityState} hasFocus=${document.hasFocus()}`)
-    if (document.visibilityState === 'visible') {
-      lastRaf = Date.now()
-      stalled = false
-    }
+    watchWhileVisible()
   })
 }
 
