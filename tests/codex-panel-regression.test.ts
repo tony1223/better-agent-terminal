@@ -245,6 +245,7 @@ async function main() {
     'zh-TW': '已隱藏 {{count}} 個工具',
     'zh-CN': '已隐藏 {{count}} 个工具',
     ja: '{{count}}件のツールを非表示',
+    ar: 'أدوات مخفية: {{count}}',
   } as const
   for (const [locale, expected] of Object.entries(localeExpectations)) {
     const translations = JSON.parse(await readFile(`renderer/src/locales/${locale}.json`, 'utf8')) as {
