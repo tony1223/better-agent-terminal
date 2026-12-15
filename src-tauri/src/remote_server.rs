@@ -1568,7 +1568,11 @@ fn handle_client(
                         sink,
                     );
                     let response = match result {
-                        Ok(value) => {
+                        Ok(mut value) => {
+                            if mobile_tool_previews && matches!(canonical_remote_channel(&channel).as_str(),
+                                "claude:get-session-state" | "claude:sync-session" | "claude:load-archived") {
+                                crate::remote_tool_preview::compact(&mut value);
+                            }
                             remote_debug_log(
                                 &invoke_app,
                                 format!("invoke ok peer={invoke_peer} channel={channel}"),
@@ -1660,6 +1664,7 @@ mod profile_context_integration_tests {
             );
             host.manage(server.clone());
             host.manage(sidecar.clone());
+            host.manage(CodexAppServerState::default());
             host.manage(notification_cmd::NotificationState::default());
             host.manage(notification_cmd::AgentNotificationState::default());
             host.manage(crate::event_hub::RuntimeEventHubState::default());
@@ -1980,6 +1985,41 @@ mod profile_context_integration_tests {
                 saw_sync |= frame["params"]["events"].as_array().unwrap().iter().any(|event| event["params"]["message"]["content"] == "hello from execution host");
             }
             if saw_message && saw_sync { break; }
+        }
+        // Exercise the real upstream WebSocket, including the positional
+        // Desktop invocation and the App's named-parameter invocation.
+        let codex = upstream.ctx.state::<CodexAppServerState>();
+        codex.seed_remote_history_test();
+        let probe = call("agent:get-session-state", json!({
+            "contextId":remote["contextId"], "args":["session-1",true]
+        })).unwrap();
+        assert_eq!(probe, json!({"sessionId":"session-1"}));
+        let snapshot = call("agent:sync-session", json!({
+            "contextId":remote["contextId"], "params":{"sessionId":"session-1"}
+        })).unwrap();
+        let rows = snapshot["state"]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 120);
+        let page = &rows[0]["remotePage"];
+        assert_eq!(page["before"], 231);
+        let older = call("agent:remote-history", json!({
+            "contextId":remote["contextId"], "args":["session-1",page["key"],page["before"],50,null]
+        })).unwrap();
+        assert_eq!(older["messages"][0]["id"], "181");
+        let detail = call("agent:remote-history", json!({
+            "contextId":remote["contextId"], "params":{"sessionId":"session-1","key":page["key"],"before":351,"detail":0}
+        })).unwrap();
+        assert_eq!(detail["done"], false);
+        assert!(detail["text"].as_str().unwrap().contains("large"));
+        let state = codex.get_session_state("session-1").unwrap();
+        crate::event_hub::publish_runtime_event(&upstream.ctx, "claude:history",
+            json!({"sessionId":"session-1", "items":state["messages"]}), "codex-app-server");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if frame["channel"] == "agent:history" {
+                assert_eq!(frame["params"]["items"][0]["remotePage"], *page);
+                break;
+            }
         }
         assert!(call("workspace:load", json!({"contextId":"foreign","params":{}})).is_err());
         contexts.close(remote["contextId"].as_str().unwrap());
@@ -2885,9 +2925,15 @@ fn invoke_rust_for_remote(
         // would be a lie the client cannot tell apart from "no such session":
         // it drops the panel into a destructive resume that tears down a turn
         // the host is still streaming, and leaves the transcript unreplayed.
+        "claude:remote-history" => string_param(params, "sessionId", channel).and_then(|id| {
+            ctx.state::<CodexAppServerState>().remote_page(&id, params)
+        }),
         "claude:get-session-state" => match codex_for_remote_session(ctx, channel, params) {
             Some(route) => route.map(|(codex, session_id)| {
-                codex.get_session_state(&session_id).unwrap_or(Value::Null)
+                if params["probeOnly"] == true {
+                    return json!({"sessionId":session_id});
+                }
+                codex.session_state_for_client(&session_id, true).unwrap_or(Value::Null)
             }),
             // Unlike the meta probe below, this one must NOT answer from the
             // notification snapshot. That snapshot has no isStreaming,

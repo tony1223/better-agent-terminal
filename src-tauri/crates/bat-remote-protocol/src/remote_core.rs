@@ -14,7 +14,7 @@ const MAX_REMOTE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 // Serialized, uncompressed size, including the invoke envelope.
 pub const REMOTE_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-fn serialized_response_size(value: &Value) -> usize {
+pub fn serialized_response_size(value: &Value) -> usize {
     struct Counter(usize);
     impl Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -462,7 +462,6 @@ fn legacy_v1_param_keys(channel: &str) -> Option<&'static [&'static str]> {
         | "claude:get-account-info"
         | "claude:get-supported-commands"
         | "claude:get-supported-agents"
-        | "claude:get-session-state"
         | "claude:get-session-meta"
         | "claude:get-worktree-status"
         | "claude:get-context-usage"
@@ -494,6 +493,8 @@ fn legacy_v1_param_keys(channel: &str) -> Option<&'static [&'static str]> {
         "claude:stop-task" => Some(&["sessionId", "taskId"]),
         "claude:archive-messages" => Some(&["sessionId", "messages"]),
         "claude:load-archived" => Some(&["sessionId", "offset", "limit"]),
+        "claude:get-session-state" => Some(&["sessionId", "probeOnly"]),
+        "claude:remote-history" => Some(&["sessionId", "key", "before", "limit", "detail"]),
         "claude:fetch-subagent-messages" => Some(&["sessionId", "agentToolUseId"]),
         "claude:account-switch" | "claude:account-remove" => Some(&["accountId"]),
         "codex:account-list" => Some(&[]),

@@ -571,6 +571,10 @@
   },
 
   "claude": {
+    "remoteHistoryUnavailable": "無法載入這段歷史，已保留目前內容。請確認遠端主機已更新。",
+    "remoteDetail": "檢視完整資料",
+    "previousPart": "上一段",
+    "nextPart": "下一段",
     "fastModeUnsupported": "此模型不支援 Fast 模式。",
     "fastModeBusy": "Fast 的變更將從下一回合開始生效。",
     "fastModeNextTurn": "下回合生效",

@@ -35,6 +35,7 @@ mod host_context;
 mod latency_store;
 mod panic_log;
 mod remote_client;
+mod remote_history;
 mod profile_context;
 mod remote_server;
 mod remote_tool_preview;
@@ -432,6 +433,7 @@ fn app_builder(headless: bool) -> tauri::Builder<tauri::Wry> {
             claude_cmd::claude_get_supported_agents,
             claude_cmd::claude_get_account_info,
             claude_cmd::claude_get_session_state,
+            claude_cmd::claude_remote_history,
             claude_cmd::claude_get_session_meta,
             claude_cmd::claude_get_context_usage,
             claude_cmd::claude_get_worktree_status,

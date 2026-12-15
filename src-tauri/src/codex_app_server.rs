@@ -516,6 +516,7 @@ struct CodexSession {
     last_turn_first_token_ms: Option<u64>,
     last_turn_duration_ms: Option<u64>,
     messages: Vec<Value>,
+    remote_history: crate::remote_history::History,
     temporary_image_paths: Vec<PathBuf>,
     command_outputs: HashMap<String, BoundedCommandOutput>,
     command_output_last_emit: HashMap<String, Instant>,
@@ -1770,7 +1771,9 @@ fn sanitize_terminal_output(value: &str) -> String {
 }
 
 fn event_payload(session_id: &str, key: &str, value: Value) -> Value {
-    json!({ "sessionId": session_id, key: value })
+    let mut payload = json!({ "sessionId": session_id });
+    payload[key] = value;
+    payload
 }
 
 fn emit(app: &HostContext, name: &str, session_id: &str, key: &str, value: Value) {
@@ -3053,6 +3056,7 @@ fn push_session_item(session: &mut CodexSession, item: Value) {
     session.messages.push(item);
     if session.messages.len() > MSG_BUFFER_CAP {
         let excess = session.messages.len() - MSG_BUFFER_CAP;
+        session.remote_history.append(&session.messages[..excess]);
         session.messages.drain(0..excess);
     }
 }
@@ -5259,6 +5263,7 @@ impl CodexAppServerState {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -5326,7 +5331,7 @@ impl CodexAppServerState {
                         session.sandbox_mode, session.approval_policy
                     ),
                 );
-                session.messages.push(msg.clone());
+                push_session_item(session, msg.clone());
                 emit(app, "claude:message", &session_id, "message", msg);
                 emit(
                     app,
@@ -5358,7 +5363,7 @@ impl CodexAppServerState {
             let session = sessions.get(session_id)?;
             (session.thread_id.clone(), session.metadata(), session.messages.clone())
         };
-        emit(app, "claude:history", session_id, "items", json!(messages));
+        emit(app, "claude:history", session_id, "items", Value::Array(messages));
         emit(app, "claude:status", session_id, "meta", meta);
         Some(json!({ "ok": true, "sessionId": session_id,
             "sdkSessionId": thread_id, "alreadyLive": true }))
@@ -5557,6 +5562,7 @@ impl CodexAppServerState {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -5625,18 +5631,14 @@ impl CodexAppServerState {
                 history_items.len()
             ),
         );
+        let split = history_items.len().saturating_sub(MSG_BUFFER_CAP);
+        let history = crate::remote_history::History::default();
+        history.append(&history_items[..split]);
         {
             let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
             if let Some(session) = sessions.get_mut(&session_id) {
-                session.messages = history_items
-                    .iter()
-                    .rev()
-                    .take(MSG_BUFFER_CAP)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
+                session.remote_history = history;
+                session.messages = history_items[split..].to_vec();
             }
         }
         emit(
@@ -5644,7 +5646,7 @@ impl CodexAppServerState {
             "claude:history",
             &session_id,
             "items",
-            json!(history_items),
+            Value::Array(history_items),
         );
         emit(
             app,
@@ -5907,7 +5909,7 @@ impl CodexAppServerState {
                 "Still waiting for Codex API response.",
             );
             let msg = make_user_message(&session_id, &prompt, image_count, &audio_paths);
-            session.messages.push(msg.clone());
+            push_session_item(session, msg.clone());
             emit(app, "claude:message", &session_id, "message", msg);
             emit(
                 app,
@@ -6434,6 +6436,7 @@ impl CodexAppServerState {
             session.last_turn_first_token_ms = None;
             session.last_turn_duration_ms = None;
             session.messages.clear();
+            session.remote_history = Default::default();
             session.warned_stale_turn_ids.clear();
             session.stale_turn_event_counts.clear();
             cleanup_session_temp_images(session);
@@ -6569,7 +6572,7 @@ impl CodexAppServerState {
             session_id,
             "Session is resting. Send a message to wake it up.".to_string(),
         );
-        session.messages.push(msg.clone());
+        push_session_item(session, msg.clone());
         drop(sessions);
         emit(app, "claude:message", session_id, "message", msg);
         emit(
@@ -6596,6 +6599,34 @@ impl CodexAppServerState {
     }
 
     pub fn get_session_state(&self, session_id: &str) -> Option<Value> {
+        self.session_state_for_client(session_id, false)
+    }
+
+    pub(crate) fn remote_tail(&self, session_id: &str) -> Option<Vec<Value>> {
+        let sessions = self.inner.sessions.lock().ok()?;
+        let session = sessions.get(session_id)?;
+        Some(session.remote_history.tail(&session.messages))
+    }
+
+    pub(crate) fn remote_page(&self, session_id: &str, params: &Value) -> Result<Value, String> {
+        let (history, total) = {
+            let sessions = self.inner.sessions.lock().map_err(|_| "Sessions unavailable")?;
+            let session = sessions.get(session_id).ok_or("Session unavailable")?;
+            (session.remote_history.clone(), session.remote_history.len() + session.messages.len())
+        };
+        // Disk reads, previews and serialization run outside the shared session
+        // lock. A row evicted since the count was read is now in the prefix.
+        history.page(total, params, |index| {
+            let sessions = self.inner.sessions.lock().map_err(|_| "Sessions unavailable")?;
+            let session = sessions.get(session_id).ok_or("Session unavailable")?;
+            if !history.same_session(&session.remote_history) {
+                return Err("History changed. Reload the session.".into());
+            }
+            Ok(index.checked_sub(history.len()).and_then(|i| session.messages.get(i)).cloned())
+        })
+    }
+
+    pub(crate) fn session_state_for_client(&self, session_id: &str, remote: bool) -> Option<Value> {
         let pending_permission = self.pending_approval_data(session_id);
         self.inner
             .sessions
@@ -6603,15 +6634,26 @@ impl CodexAppServerState {
             .expect("codex sessions lock")
             .get(session_id)
             .map(|session| {
-                json!({
+                let mut snapshot = json!({
                     "sessionId": session.session_id,
                     "meta": session.metadata(),
-                    "messages": session.messages,
                     "isStreaming": session.is_running,
-                    "streamingText": session.assistant_text,
-                    "streamingThinking": session.thinking_text,
                     "pendingPermission": pending_permission,
-                })
+                });
+                snapshot["messages"] = Value::Array(if remote {
+                    session.remote_history.tail(&session.messages)
+                } else {
+                    session.messages.clone()
+                });
+                for (key, text) in [("streamingText", &session.assistant_text),
+                                    ("streamingThinking", &session.thinking_text)] {
+                    // Even fully escaped control characters fit alongside the page.
+                    let mut start = if remote { text.len().saturating_sub(192 * 1024) } else { 0 };
+                    while !text.is_char_boundary(start) { start += 1; }
+                    if start > 0 { snapshot["streamingTruncated"] = json!(true); }
+                    snapshot[key] = json!(&text[start..]);
+                }
+                snapshot
             })
     }
 
@@ -6680,7 +6722,7 @@ impl CodexAppServerState {
             session_id,
             format!("Codex model updated to {}.", session.model),
         );
-        session.messages.push(msg.clone());
+        push_session_item(session, msg.clone());
         emit(app, "claude:message", session_id, "message", msg);
         emit(app, "claude:status", session_id, "meta", meta.clone());
         Some(json!(true))
@@ -6715,7 +6757,7 @@ impl CodexAppServerState {
             session_id,
             format!("Codex reasoning effort updated to {}.", session.effort),
         );
-        session.messages.push(msg.clone());
+        push_session_item(session, msg.clone());
         emit(app, "claude:message", session_id, "message", msg);
         emit(app, "claude:status", session_id, "meta", meta);
         Some(json!(true))
@@ -6738,7 +6780,7 @@ impl CodexAppServerState {
             session_id,
             format!("Codex sandbox updated to {}.", session.sandbox_mode),
         );
-        session.messages.push(msg.clone());
+        push_session_item(session, msg.clone());
         emit(app, "claude:message", session_id, "message", msg);
         Some(json!(true))
     }
@@ -6760,7 +6802,7 @@ impl CodexAppServerState {
             session_id,
             format!("Codex approval updated to {}.", session.approval_policy),
         );
-        session.messages.push(msg.clone());
+        push_session_item(session, msg.clone());
         emit(app, "claude:message", session_id, "message", msg);
         Some(json!(true))
     }
@@ -7978,7 +8020,7 @@ fn handle_item_completed(
                 if !thinking.is_empty() {
                     msg["thinking"] = json!(thinking);
                 }
-                session.messages.push(msg.clone());
+                push_session_item(session, msg.clone());
                 (Some(msg), None)
             } else {
                 (None, Some(()))
@@ -8484,6 +8526,7 @@ mod tests {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -8496,6 +8539,19 @@ mod tests {
             ignored_turn_ids: Vec::new(),
             warned_stale_turn_ids: Vec::new(),
             stale_turn_event_counts: HashMap::new(),
+        }
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    impl CodexAppServerState {
+        pub(crate) fn seed_remote_history_test(&self) {
+            let mut session = test_codex_session();
+            session.messages.clear();
+            for i in 0..350 {
+                push_session_item(&mut session, json!({"id":i.to_string(), "role":"assistant","content":"row"}));
+            }
+            push_session_item(&mut session, json!({"id":"large","toolName":"Read","input":{},"result":"x".repeat(5_000_000)}));
+            self.inner.sessions.lock().unwrap().insert("session-1".into(), session);
         }
     }
 
@@ -9504,6 +9560,7 @@ mod tests {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -9557,6 +9614,7 @@ mod tests {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -9618,6 +9676,7 @@ mod tests {
             last_turn_first_token_ms: None,
             last_turn_duration_ms: None,
             messages: Vec::new(),
+            remote_history: Default::default(),
             temporary_image_paths: Vec::new(),
             command_outputs: HashMap::new(),
             command_output_last_emit: HashMap::new(),
@@ -10311,9 +10370,69 @@ invalid json
 
         let recovered = state.get_session_state("session-1").expect("state");
         assert_eq!(recovered["pendingPermission"], request_data);
+        let remote = state.session_state_for_client("session-1", true).unwrap();
+        assert_eq!(remote["pendingPermission"], request_data);
         // Another session's approval is not this session's problem.
         assert!(state.get_session_state("session-2").is_none());
     }
+
+    #[test]
+    fn remote_codex_large_history_pages_survive_live_eviction_and_fit_both_protocols() {
+        use crate::remote_core::{guard_remote_history_event, guard_remote_invoke_response, serialized_response_size};
+        let state = CodexAppServerState::default();
+        let mut session = test_codex_session();
+        session.messages.clear();
+        session.assistant_text = "串流".repeat(200_000);
+        session.thinking_text = "推理".repeat(200_000);
+        for i in 0..420 {
+            let item = if i == 418 {
+                json!({"id":i.to_string(), "toolName":"Bash", "input":{}, "result":"x".repeat(26_098_420)})
+            } else {
+                json!({"id":i.to_string(), "role":"assistant", "content":"界".repeat(4000)})
+            };
+            push_session_item(&mut session, item);
+        }
+        assert_eq!(session.messages.len(), MSG_BUFFER_CAP);
+        state.inner.sessions.lock().unwrap().insert("session-1".into(), session);
+        let snapshot = state.session_state_for_client("session-1", true).unwrap();
+        assert_eq!(snapshot["streamingTruncated"], true);
+        assert!(snapshot["streamingText"].as_str().unwrap().ends_with("串流"));
+        let rows = snapshot["messages"].as_array().unwrap();
+        assert!(rows.len() < 120 && rows.len() > 1);
+        assert!(serialized_response_size(&snapshot["messages"]) <= 1024 * 1024);
+        let page = rows[0]["remotePage"].clone();
+        assert_eq!(page["total"], 420);
+        assert_eq!(rows[rows.len()-2]["remoteDetail"]["index"], 418);
+        assert_eq!(rows[rows.len()-2]["payloadPreview"]["result"], true);
+        let frame = guard_remote_history_event(json!({
+            "type":"event", "channel":"agent:history",
+            "params":{"sessionId":"session-1","items":rows}, "args":["session-1",rows]
+        }));
+        assert_eq!(frame["params"]["items"][0]["remotePage"], page);
+        let response = guard_remote_invoke_response(json!({"type":"invoke-result","result":{"state":snapshot}}));
+        assert_eq!(response["type"], "invoke-result");
+        {
+            let mut sessions = state.inner.sessions.lock().unwrap();
+            let session = sessions.get_mut("session-1").unwrap();
+            assert_eq!(session.messages[MSG_BUFFER_CAP - 2]["result"].as_str().unwrap().len(), 26_098_420);
+            push_session_item(session, json!({"id":"420","role":"assistant","content":"new"}));
+        }
+        let mut end = page["before"].as_u64().unwrap() as usize;
+        assert_eq!(end + rows.len(), 420);
+        for (i,row) in rows.iter().enumerate() { assert_eq!(row["id"], (end+i).to_string()); }
+        while end > 0 {
+            let earlier = state.remote_page("session-1", &json!({"key":page["key"],"before":end,"limit":100})).unwrap();
+            assert_eq!(earlier["end"], end);
+            let start = earlier["start"].as_u64().unwrap() as usize;
+            let items = earlier["messages"].as_array().unwrap();
+            assert!(start < end && end - start == items.len());
+            for (i,row) in items.iter().enumerate() { assert_eq!(row["id"], (start+i).to_string()); }
+            end = start;
+        }
+        state.inner.sessions.lock().unwrap().insert("session-1".into(), test_codex_session());
+        assert!(state.remote_page("session-1", &json!({"key":page["key"],"before":0})).is_err());
+    }
+
     const BUNDLED_CODEX: &str = "native:/opt/bat-server/releases/v3.2.5/codex-runtime/bin/codex";
     const MANAGED_CODEX: &str =
         "native:/home/u/.bat-server/runtimes/codex/0.152.1/linux-x64/bin/codex";

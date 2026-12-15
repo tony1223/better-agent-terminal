@@ -4783,13 +4783,15 @@ pub async fn claude_get_session_state(
     codex_state: State<'_, CodexAppServerState>,
     session_id: String,
     agent_preset: Option<String>,
+    probe_only: Option<bool>,
 ) -> Result<Value, BridgeError> {
     if let Some(result) = remote_invoke_for_window(
         &HostContext::from_app(app.clone()),
         &state,
         &window,
         "agent:get-session-state",
-        vec![json!(session_id.clone())],
+        if probe_only == Some(true) { vec![json!(session_id), json!(true)] }
+        else { vec![json!(session_id)] },
         DEFAULT_TIMEOUT,
     )
     .await
@@ -4797,9 +4799,25 @@ pub async fn claude_get_session_state(
         return result;
     }
     ensure_local_agent_session_access(&app, &window, &session_id)?;
+    if probe_only == Some(true) && codex_state.is_owned(&session_id) {
+        return Ok(json!({"sessionId":session_id}));
+    }
     ClaudeRuntimeRouter::from_states(app, &state, &codex_state)
         .session_state(session_id, agent_preset)
         .await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn claude_remote_history(
+    app: AppHandle, window: WebviewWindow, state: State<'_, SidecarState>,
+    session_id: String, key: String, before: u64, limit: u32, detail: Option<u64>,
+) -> Result<Value, BridgeError> {
+    remote_invoke_for_window(
+        &HostContext::from_app(app), &state, &window, "agent:remote-history",
+        vec![json!(session_id), json!(key), json!(before), json!(limit), json!(detail)],
+        DEFAULT_TIMEOUT,
+    ).await.unwrap_or_else(|| Err(BridgeError::from("Remote session unavailable".to_string())))
 }
 
 #[cfg(feature = "desktop")]

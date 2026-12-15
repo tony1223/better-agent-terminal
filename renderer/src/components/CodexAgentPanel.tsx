@@ -1,4 +1,4 @@
-import { createBackoff, formatError } from '../utils/resume-recovery'
+import { createBackoff, formatError, isOversizedResponse, isRemoteHistoryGap, remoteHistoryCursor } from '../utils/resume-recovery'
 import { persistTranscriptArchive, readArchivePage, releaseArchivedSnapshots, resolveTranscriptPrompt, transcriptArchivePrefix, type ArchivePage } from '../utils/transcript-window'
 import { host, isTauri } from '../host-api'
 import { getClaudeModelPricing, type ClaudeModelPricing } from '../utils/claude-model-pricing'
@@ -52,6 +52,7 @@ import { AgentFilePreview } from './AgentFilePreview'
 import { AgentToolInput } from './AgentToolInput'
 import { codexChangeDiffText, codexDiffLineClass, isCodexDiffChangeLine } from './CodexFileDiff.helpers'
 import { prepareSpecialToolResult } from './CodexAgentPanel.helpers'
+import { RemoteHistoryDetail } from './RemoteHistoryDetail'
 import { countTextLines } from '../utils/text-lines'
 import { SubagentTranscriptCache } from '../utils/subagent-transcript-cache'
 import { formatToolElapsed, toolRowLayout } from './CodexAgentPanel.helpers'
@@ -622,7 +623,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     archiveWriteQueueRef.current = pending
     return pending
   }, [])
+  const remoteHistoryKey = useRef<string | undefined>(undefined)
+  const [historyError, setHistoryError] = useState(false)
   const resetArchivePage = useCallback(() => {
+    remoteHistoryKey.current = undefined
+    setHistoryError(false)
     archiveRevisionRef.current++
     archiveRequestRef.current = null
     archiveWindowRef.current = { start: 0, end: 0, total: 0 }
@@ -631,6 +636,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     setIsLoadingMore(false)
   }, [])
   const applyArchivePage = useCallback((page: ArchivePage<MessageItem>) => {
+    setHistoryError(false)
     const total = Math.max(page.total, archivedCountRef.current)
     archiveWindowRef.current = { start: page.start, end: page.end, total }
     archivedCountRef.current = total
@@ -640,6 +646,34 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     setHasMoreArchived(page.start > 0 || (page.end === 0 && total > 0))
     setHasNewerArchived(page.end > 0 && page.end < total)
   }, [])
+
+  const adoptRemotePage = useCallback((page: { key: string; before: number }) => {
+    if (remoteHistoryKey.current !== page.key) {
+      resetArchivePage()
+      remoteHistoryKey.current = page.key
+      setLoadedArchive([])
+      archivedIdsRef.current.clear()
+      loadedFromArchiveRef.current = 0
+    }
+    archivedCountRef.current = page.before
+    const current = archiveWindowRef.current
+    setHasMoreArchived(current.end > 0 ? current.start > 0 : page.before > 0)
+    setHasNewerArchived(current.end > 0 && current.end < page.before)
+    setHistoryError(false)
+  }, [resetArchivePage])
+
+  const loadTranscriptPage = useCallback(async (offset: number, limit: number) => {
+    const key = remoteHistoryKey.current
+    if (!key) return host.claude.loadArchived(sessionId, offset, limit)
+    const total = archivedCountRef.current
+    if (limit === 0) return { total, messages: [], hasMore: total > 0 }
+    const before = Math.max(0, total - offset)
+    const page = await host.claude.remoteHistory(sessionId, key, before, limit)
+    if (remoteHistoryKey.current !== key || page.end !== before || !Number.isSafeInteger(page.start)
+      || page.start < 0 || page.start > before || (before && page.start === before)
+      || page.messages?.length !== before - page.start) throw new Error('Invalid remote history page')
+    return { ...page, total }
+  }, [sessionId])
 
   useEffect(() => () => {
     archiveRevisionRef.current++
@@ -1009,6 +1043,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   }, [allMessages.length, hasMoreArchived, isLoadingMore, loadedArchive.length, messages.length, sessionId])
 
   const loadInitialArchivedMessages = useCallback((reason: string) => {
+    if (remoteHistoryKey.current) return
     if (initialArchiveLoadInFlightRef.current) return undefined
     initialArchiveLoadInFlightRef.current = true
     let cancelled = false
@@ -1043,7 +1078,9 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   // Show enough recent archived context by default while still keeping older
   // archive pages opt-in through the load-more button.
   useEffect(() => {
-    if (autoLoadedArchiveSessionRef.current === sessionId) return
+    // Let a remote host advertise its own scrollback first. Otherwise a
+    // second, unrelated archive request races every reconnect.
+    if (isRemoteConnected || autoLoadedArchiveSessionRef.current === sessionId) return
     autoLoadedArchiveSessionRef.current = sessionId
     const cancelLoad = loadInitialArchivedMessages('auto-load')
     return () => {
@@ -1052,7 +1089,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         autoLoadedArchiveSessionRef.current = null
       }
     }
-  }, [loadInitialArchivedMessages, sessionId])
+  }, [isRemoteConnected, loadInitialArchivedMessages, sessionId])
 
   useEffect(() => {
     if (!hasMoreArchived || isLoadingMore) return
@@ -1144,6 +1181,14 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     if (archivingRef.current) return
     const snapshots = transcriptArchivePrefix(messages)
     if (snapshots.length === 0) return
+    if (remoteHistoryKey.current) {
+      // The host already owns these rows. Never persist a preview over them.
+      archivedCountRef.current += snapshots.length
+      setHasMoreArchived(archiveWindowRef.current.start > 0 || archiveWindowRef.current.end === 0)
+      setHasNewerArchived(archiveWindowRef.current.end > 0 && archiveWindowRef.current.end < archivedCountRef.current)
+      setMessages(prev => releaseArchivedSnapshots(prev, snapshots))
+      return
+    }
     const revision = archiveRevisionRef.current
     archivingRef.current = true
     const toArchive = snapshots.filter(m => !archivedIdsRef.current.has(m.id))
@@ -1187,7 +1232,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     setIsLoadingMore(true)
     followOutputRef.current = direction === 'latest'
     try {
-      const page = await readArchivePage((offset, limit) => host.claude.loadArchived(sessionId, offset, limit), normalizeMessageItems, {
+      const page = await readArchivePage(loadTranscriptPage, normalizeMessageItems, {
         total: archivedCountRef.current,
         limit: LOAD_BATCH,
         ...(direction === 'older' && current.end > 0 ? { end: current.start } : {}),
@@ -1202,11 +1247,14 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         if (container) container.scrollTop = 0
       })
     } catch (err) {
-      if (revision === archiveRevisionRef.current) host.debug.log('[CodexAgentPanel] archive page failed:', String(err))
+      if (revision === archiveRevisionRef.current) {
+        setHistoryError(true)
+        host.debug.log('[CodexAgentPanel] archive page failed:', String(err))
+      }
     } finally {
       if (archiveRequestRef.current === token) { archiveRequestRef.current = null; setIsLoadingMore(false) }
     }
-  }, [sessionId, applyArchivePage, scrollToBottomAfterRender])
+  }, [loadTranscriptPage, applyArchivePage, scrollToBottomAfterRender])
   const loadMoreArchived = useCallback(() => navigateArchive('older'), [navigateArchive])
   const loadNewerArchived = useCallback(() => navigateArchive('newer'), [navigateArchive])
   const loadLatestArchived = useCallback(() => navigateArchive('latest'), [navigateArchive])
@@ -1738,6 +1786,14 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
 
       api.onHistory((sid: string, items: unknown[]) => {
         if (sid !== sessionId) return
+        if (isRemoteHistoryGap(items) || (!items.length && (messageCountRef.current > 0 ||
+          archivedCountRef.current > 0 || remoteHistoryKey.current))) {
+          setIsResumingHistory(false)
+          setHistoryError(true)
+          return
+        }
+        const page = remoteHistoryCursor(items)
+        if (page) adoptRemotePage(page)
         archiveDlog(`${tag} onHistory items=${(items as unknown[]).length} pendingPromptSent=${pendingPromptSentRef.current}`)
         historyItemsReceivedRef.current = true
         historyLoadedRef.current = true
@@ -1775,7 +1831,9 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         const historyItems = dedupeMessagesById(mainItems)
         const archiveHistoryItems = transcriptArchivePrefix(historyItems)
         const liveHistoryItems = historyItems.slice(archiveHistoryItems.length)
-        if (historyItems.length > 0 || loadedFromArchiveRef.current === 0) {
+        if (page) {
+          seenMessageIds.clear()
+        } else if (historyItems.length > 0) {
           resetArchivePage()
           const revision = archiveRevisionRef.current
           setLoadedArchive([])
@@ -1935,8 +1993,20 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         retryBackoff.reset()
         if (cancelled) return
         setMessages(prev => prev.filter(m => m.id !== `sys-resume-failed-${sessionId}`))
+        const revision = archiveRevisionRef.current
         const existingState = await host.claude.getSessionState(sessionId)
-        if (cancelled || !existingState) return
+        if (cancelled || revision !== archiveRevisionRef.current) return
+        const page = remoteHistoryCursor(existingState?.messages)
+        if (isRemoteConnected && !page && !historyItemsReceivedRef.current && !loadedFromArchiveRef.current) {
+          loadInitialArchivedMessages('legacy-remote')
+        }
+        if (!existingState) return
+        if (isRemoteHistoryGap(existingState.messages)) {
+          setHistoryError(true)
+          setIsResumingHistory(false)
+          return
+        }
+        if (page) adoptRemotePage(page)
         const existingMessages = normalizeMessageItems(existingState.messages)
         historyLoadedRef.current = true
         setIsResumingHistory(false)
@@ -2012,6 +2082,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             return
           }
           dlog(`${stag} mount effect init failed: ${formatError(err, { sessionId })}`)
+          if (isOversizedResponse(err)) {
+            if (!messageCountRef.current && !loadedFromArchiveRef.current) loadInitialArchivedMessages('oversized-remote')
+            setHistoryError(true)
+            return
+          }
           setMessages(prev => [...prev.filter(m => m.id !== `sys-resume-failed-${sessionId}`), {
             id: `sys-resume-failed-${sessionId}`, sessionId, role: 'system' as const,
             content: t('claude.sessionResumeFailed', { message }), timestamp: Date.now(),
@@ -2075,7 +2150,13 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         : (effortLevelForClaudeMode(effectiveEffortMode) || 'high')
       const effectiveUltracode = !isCodexSession && isUltracodeEffortMode(effectiveEffortMode)
 
-      const existingState = await host.claude.getSessionState(sessionId)
+      const existingState = await host.claude.probeSession(sessionId).catch(async (error: unknown) => {
+        // Legacy hosts ignore probeOnly. A rejected state is not a missing session.
+        if (!isOversizedResponse(error)) throw error
+        const meta = await host.claude.getSessionMeta(sessionId)
+        if (!meta?.sdkSessionId) throw error
+        return meta
+      })
       if (existingState) {
         dlog(`${stag} ensureSessionStarted: existing session`)
         return
@@ -2403,22 +2484,24 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     }
     setShowResumeList(false)
     setResumeSessions([])
-    // Clear UI immediately so user sees the switch
-    resetSubagentState()
-    historyItemsReceivedRef.current = false
-    autoLoadedArchiveSessionRef.current = null
-    setMessages([])
-    resetArchivePage()
-    setLoadedArchive([])
-    archivedCountRef.current = 0
-    loadedFromArchiveRef.current = 0
-    archivedIdsRef.current = new Set()
-    seenMessageIds.clear()
-    setHasMoreArchived(false)
-    setStreamingText('')
-    setStreamingThinking('')
-    setIsStreaming(false)
-    setSessionMeta(null)
+    // A failed reload of the same thread must leave the rendered rows intact.
+    if (workspaceStore.getState().terminals.find(t => t.id === sessionId)?.sdkSessionId !== sdkSessionId) {
+      resetSubagentState()
+      historyItemsReceivedRef.current = false
+      autoLoadedArchiveSessionRef.current = null
+      setMessages([])
+      resetArchivePage()
+      setLoadedArchive([])
+      archivedCountRef.current = 0
+      loadedFromArchiveRef.current = 0
+      archivedIdsRef.current = new Set()
+      seenMessageIds.clear()
+      setHasMoreArchived(false)
+      setStreamingText('')
+      setStreamingThinking('')
+      setIsStreaming(false)
+      setSessionMeta(null)
+    }
     // Reset the started guard so the new session can start
     clearStartedSessionTracking(sessionId)
     // Mark that history will be loaded — prevents sys-init from wiping messages
@@ -2500,7 +2583,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     try {
       await archiveWriteQueueRef.current
       prompt = await resolveTranscriptPrompt(target.id, messages,
-        (offset, limit) => host.claude.loadArchived(sessionId, offset, limit), normalizeMessageItems)
+        loadTranscriptPage, normalizeMessageItems)
     } catch (err) {
       alert('Rewind failed: ' + String(err))
       return
@@ -4821,6 +4904,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             setContextMenu({ x: e.clientX, y: e.clientY, kind: 'messages' })
           }}
         >
+          {historyError && <div className="claude-load-more" role="status">{t('claude.remoteHistoryUnavailable')}</div>}
           {(hasMoreArchived || isLoadingMore) && (
             <div className="claude-load-more">
               <button
@@ -4864,7 +4948,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
                   <button className="claude-load-more-btn" onClick={loadNewerArchived} disabled={isLoadingMore}>{t('claude.loadNewerMessages')}</button>
                 </div>
               ) : null
-              return <Fragment key={item.id || `msg-${i}`}>{archiveGap}{divider}{unseen}{renderMessage(item, i)}</Fragment>
+              return <Fragment key={item.id || `msg-${i}`}>
+                {archiveGap}{divider}{unseen}{renderMessage(item, i)}
+                {item.remoteDetail && <RemoteHistoryDetail sessionId={sessionId} cursor={item.remoteDetail}
+                  key={item.remoteDetail.key + '/' + item.remoteDetail.index} />}
+              </Fragment>
             },
           )}
           <AgentLiveOutput live={live} showThinkingMsg={showThinkingMsg} reasoningCwd={markdownCwd} onOutput={followOutput} />

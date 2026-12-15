@@ -1,4 +1,4 @@
-import { createBackoff, formatError } from '../utils/resume-recovery'
+import { createBackoff, formatError, isOversizedResponse, isRemoteHistoryGap } from '../utils/resume-recovery'
 import { persistTranscriptArchive, readArchivePage, releaseArchivedSnapshots, resolveTranscriptPrompt, transcriptArchivePrefix, type ArchivePage } from '../utils/transcript-window'
 import { host, isTauri } from '../host-api'
 import { getClaudeModelPricing, type ClaudeModelPricing } from '../utils/claude-model-pricing'
@@ -1883,6 +1883,10 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
 
       api.onHistory((sid: string, items: unknown[]) => {
         if (sid !== sessionId) return
+        if (isRemoteHistoryGap(items)) {
+          setIsResumingHistory(false)
+          return
+        }
         archiveDlog(`${tag} onHistory items=${(items as unknown[]).length} pendingPromptSent=${pendingPromptSentRef.current}`)
         hostEventSeqRef.current += 1
         historyLoadedRef.current = true
@@ -2289,7 +2293,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
             id: `sys-resume-failed-${sessionId}`, sessionId, role: 'system' as const,
             content: t('claude.sessionResumeFailed', { message }), timestamp: Date.now(),
           }])
-          retryTimer = setTimeout(() => { void initialize() }, retryBackoff.next())
+          if (!isOversizedResponse(err)) retryTimer = setTimeout(() => { void initialize() }, retryBackoff.next())
         }
       }
     }

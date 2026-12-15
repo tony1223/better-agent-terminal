@@ -82,6 +82,15 @@ impl RuntimeEventHubState {
         // Keep a monotonic sequence internally so future buffering/replay can
         // be added without changing renderer event payloads.
         let _seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Bound Codex history *before* replay recording, legacy duplication,
+        // relay fan-out and frame-size checks. Desktop-local history is intact.
+        let remote_history = if origin == "codex-app-server" && topic == "claude:history" {
+            payload["sessionId"].as_str().and_then(|id| {
+                let runtime = app.try_state::<crate::codex_app_server::CodexAppServerState>()?;
+                let items = runtime.remote_tail(id)?;
+                Some(serde_json::json!({"sessionId":id,"items":items}))
+            })
+        } else { None };
         // Desktop events with a known owner only wake that webview. Unknown
         // and global events retain the legacy broadcast behaviour. A
         // headless HostContext always emits once to its RemoteServer sink.
@@ -104,7 +113,7 @@ impl RuntimeEventHubState {
         #[cfg(not(feature = "desktop"))]
         {
             let _ = targets;
-            app.emit(topic, payload.clone());
+            app.emit(topic, remote_history.unwrap_or_else(|| payload.clone()));
         }
         notification::update_agent_activity_from_event(app, topic, &payload);
         notification::update_agent_session_meta_from_event(app, topic, &payload);
@@ -119,7 +128,7 @@ impl RuntimeEventHubState {
             && is_proxied_remote_event(topic)
         {
             if let Some(remote_state) = app.try_state::<RustRemoteServerState>() {
-                remote_state.broadcast_event(topic, &payload);
+                remote_state.broadcast_event(topic, remote_history.as_ref().unwrap_or(&payload));
             }
         }
         #[cfg(not(feature = "desktop"))]

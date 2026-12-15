@@ -1,7 +1,24 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createBackoff, formatError } from '../renderer/src/utils/resume-recovery.ts'
+import { createBackoff, formatError, isOversizedResponse, isRemoteHistoryGap, remoteHistoryCursor } from '../renderer/src/utils/resume-recovery.ts'
 import { BoundedSeenIds, dedupeMessagesById, mergeHistoryMessages } from '../renderer/src/utils/message-dedupe.ts'
+
+test('oversized legacy and structured responses cannot be repaired by reconnect timers', () => {
+  assert.equal(isOversizedResponse({ code: 'REMOTE_RESPONSE_TOO_LARGE' }), true)
+  assert.equal(isOversizedResponse(new Error('Remote response exceeds the serialized size budget; request a smaller page')), true)
+  assert.equal(isOversizedResponse(new Error('socket disconnected')), false)
+})
+
+test('a transport gap cannot become the transcript, but normal per-row gaps remain readable', () => {
+  assert.equal(isRemoteHistoryGap([{ id: 'hist-remote-gap' }]), true)
+  assert.equal(isRemoteHistoryGap([{ historyGap: { id: 'hist-remote-gap', sizeBytes: 26098420 } }]), true)
+  assert.equal(isRemoteHistoryGap([{ id: 'm' }, { id: 'hist-remote-gap' }]), false)
+  assert.equal(isRemoteHistoryGap([{ id: 'hist-line-gap' }]), false)
+  const page = { key: 'instance', before: 100 }
+  assert.deepEqual(remoteHistoryCursor([{ remotePage: page }]), page)
+  assert.equal(remoteHistoryCursor([{ remotePage: { ...page, before: -1 } }]), undefined)
+  assert.equal(remoteHistoryCursor([]), undefined)
+})
 
 test('formatError selects structured fields for Error, objects, strings and unusual inputs', () => {
   const error = Object.assign(new Error('offline'), { code: 'DISCONNECTED', token: 'never-log' })

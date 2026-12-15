@@ -1,4 +1,22 @@
 let remoteHost: string | undefined
+
+export function isOversizedResponse(error: unknown): boolean {
+  const e = error as { message?: string; code?: string } | null
+  return e?.code === 'REMOTE_RESPONSE_TOO_LARGE'
+    || /REMOTE_RESPONSE_TOO_LARGE|Remote response exceeds the serialized size budget/i.test(String(e?.message ?? error))
+}
+
+// A transport gap is a failed delivery, never a replacement transcript.
+export function isRemoteHistoryGap(items: unknown): boolean {
+  if (!Array.isArray(items) || items.length !== 1) return false
+  const item = items[0]
+  return item?.historyGap?.id === 'hist-remote-gap' || item?.id === 'hist-remote-gap'
+}
+
+export function remoteHistoryCursor(items: unknown): { key: string; before: number } | undefined {
+  const page = Array.isArray(items) && items[0]?.remotePage
+  if (typeof page?.key === 'string' && page.key && Number.isSafeInteger(page.before) && page.before >= 0) return page
+}
 export function setRemoteErrorHost(host: string) { remoteHost = host }
 
 // Only selected fields cross the log boundary; never serialize request options.

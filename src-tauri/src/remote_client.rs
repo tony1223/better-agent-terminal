@@ -1108,11 +1108,15 @@ fn handle_frame(
         };
         if let Some(pending) = pending.remove(id) {
             let result = if frame_type == "invoke-error" {
-                Err(frame
+                let message = frame
                     .get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("Remote invoke failed")
-                    .to_string())
+                    .unwrap_or("Remote invoke failed");
+                Err(if frame["code"] == "REMOTE_RESPONSE_TOO_LARGE" {
+                    format!("REMOTE_RESPONSE_TOO_LARGE: {message}")
+                } else {
+                    message.to_string()
+                })
             } else {
                 Ok(frame.get("result").cloned().unwrap_or(Value::Null))
             };

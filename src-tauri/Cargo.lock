@@ -486,6 +486,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tauri-winrt-notification",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tungstenite",

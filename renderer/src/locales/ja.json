@@ -554,6 +554,10 @@
     "daysAgo": "{{count}} 日前"
   },
   "claude": {
+    "remoteHistoryUnavailable": "履歴の一部を読み込めませんでした。現在の内容は保持されています。リモートホストが最新か確認してください。",
+    "remoteDetail": "全データを表示",
+    "previousPart": "前の部分",
+    "nextPart": "次の部分",
     "fastModeUnsupported": "このモデルは Fast に対応していません。",
     "fastModeBusy": "Fast の変更は次のターンから適用されます。",
     "fastModeNextTurn": "次のターンから",

@@ -574,6 +574,10 @@
   },
 
   "claude": {
+    "remoteHistoryUnavailable": "Couldn’t load this part of the history. Existing messages were kept. Check that the remote host is up to date.",
+    "remoteDetail": "View full data",
+    "previousPart": "Previous part",
+    "nextPart": "Next part",
     "fastModeUnsupported": "This model does not support Fast mode.",
     "fastModeBusy": "Fast changes apply from the next turn.",
     "fastModeNextTurn": "next turn",

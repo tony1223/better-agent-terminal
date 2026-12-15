@@ -1085,6 +1085,15 @@ function createTauriHost(): BatAppAPI {
               { sessionId, offset, limit },
             )
         }
+        if (key === 'probeSession') {
+          return async (sessionId: string) => getInvoke()<unknown>('claude_get_session_state', {
+            sessionId, probeOnly: true, agentPreset: await getAgentPresetForSession(sessionId),
+          })
+        }
+        if (key === 'remoteHistory') {
+          return (sessionId: string, key: string, before: number, limit: number, detail?: number) =>
+            getInvoke()<unknown>('claude_remote_history', { sessionId, key, before, limit, detail })
+        }
         if (key === 'clearArchive') {
           return (sessionId: string) =>
             getInvoke()<boolean>('claude_clear_archive', { sessionId })
