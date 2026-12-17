@@ -2,6 +2,7 @@ import { host } from '../host-api'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { HighlightedCode } from './PathLinker'
 import { MarkdownPreview } from './MarkdownPreview'
+import { DocumentPreview } from './DocumentPreview'
 import { CsvPreview } from './CsvPreview'
 import { HtmlPreview } from './HtmlPreview'
 import { CopyContentButton } from './CopyContentButton'
@@ -262,7 +263,7 @@ ${fileName}`
         if (!silentRefresh) setError('Failed to load image')
         setLoading(false)
       })
-    } else if (type === 'pdf') {
+    } else if (type === 'pdf' || type === 'word') {
       setLoading(false)
     } else {
       setError('Preview not available for this file type')
@@ -346,16 +347,9 @@ ${fileName}`
     )
   }
 
-  if (previewKindOf(fileName) === 'pdf') {
-    return (
-      <div className="file-preview-pdf">
-        <iframe
-          src={`file://${filePath}`}
-          style={{ width: '100%', height: '100%', border: 'none' }}
-          title={`PDF Preview: ${fileName}`}
-        />
-      </div>
-    )
+  const kind = previewKindOf(fileName)
+  if (kind === 'pdf' || kind === 'word') {
+    return <DocumentPreview filePath={filePath} />
   }
 
   if (content !== null) {

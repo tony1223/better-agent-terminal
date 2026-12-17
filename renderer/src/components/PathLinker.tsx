@@ -4,13 +4,15 @@ import { useTranslation } from 'react-i18next'
 import { RevealPathMenu, type RevealPathTarget } from './RevealPathMenu'
 import { LinkContextMenu, type LinkMenuTarget } from './LinkContextMenu'
 import { MarkdownPreview } from './MarkdownPreview'
+import { DocumentPreview } from './DocumentPreview'
+import { parseHostFileLink, resolveChatMarkdownHref } from '../utils/markdown-preview-links'
 import { CsvPreview } from './CsvPreview'
 import { HtmlPreview } from './HtmlPreview'
 import { CopyContentButton } from './CopyContentButton'
 import { formatErrorMessage } from '../utils/error-message'
 import { stripLineSuffix } from '../utils/file-path'
 import {
-  EXT_TO_LANG, IMAGE_EXTS, getFileExt as getExt, getRichPreviewKind, isScriptFile,
+  EXT_TO_LANG, IMAGE_EXTS, getFileExt as getExt, getRichPreviewKind, isScriptFile, isDocumentFile,
 } from '../utils/file-preview'
 import hljs from 'highlight.js/lib/core'
 import 'highlight.js/styles/vs2015.css'
@@ -83,8 +85,8 @@ type TokenType = 'text' | 'path' | 'url' | 'mdlink'
 interface Token { type: TokenType; text: string; href?: string }
 
 // Markdown link: [text](url)  |  Bare URL: https://..., http://..., or file:///...
-const MD_LINK_RE = /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+)\)/g
-const URL_RE = /(?:https?|file):\/\/[^\s<>)\]]+/g
+const MD_LINK_RE = /\[([^\]]+)\]\(((?:(?:https?|file):\/\/|sandbox:\/)[^\s)]+)\)/gi
+const URL_RE = /(?:(?:https?|file):\/\/|sandbox:\/)[^\s<>)\]]+/gi
 
 function tokenize(text: string): Token[] {
   // Pass 1: extract markdown links and bare URLs
@@ -176,6 +178,7 @@ interface FilePreviewModalProps {
 export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreviewModalProps) {
   const { t } = useTranslation()
   const { path: filePath } = stripLineSuffix(rawFilePath)
+  const documentFile = isDocumentFile(filePath)
   const [content, setContent] = useState<string | null>(null)
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -203,7 +206,9 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
     setOpenError(null)
     setLoading(true)
     const ext = getExt(filePath)
-    if (IMAGE_EXTS.has(ext)) {
+    if (documentFile) {
+      setLoading(false)
+    } else if (IMAGE_EXTS.has(ext)) {
       host.image.readAsDataUrl(filePath).then(url => {
         if (!cancelled) { setImageUrl(url); setLoading(false) }
       }).catch(() => {
@@ -222,7 +227,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
       })
     }
     return () => { cancelled = true }
-  }, [filePath])
+  }, [filePath, documentFile])
 
   const handleCopyPath = useCallback(() => {
     navigator.clipboard.writeText(filePath).then(() => {
@@ -346,7 +351,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
   // Ctrl+F to open search, Escape to close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+      if (!documentFile && (e.ctrlKey || e.metaKey) && e.key === 'f') {
         e.preventDefault()
         setSearchOpen(true)
         setTimeout(() => searchInputRef.current?.focus(), 50)
@@ -360,7 +365,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
     const modal = bodyRef.current?.closest('.path-preview-modal')
     modal?.addEventListener('keydown', handleKeyDown as EventListener)
     return () => modal?.removeEventListener('keydown', handleKeyDown as EventListener)
-  }, [searchOpen])
+  }, [searchOpen, documentFile])
 
   const fileName = filePath.split(/[\\\/]/).pop() || filePath
 
@@ -379,6 +384,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
           >
             {copied ? '\u2713' : '\u2398'}
           </button>
+          {!documentFile && <>
           <button
             className="path-preview-btn"
             onClick={() => { void handleOpenPath() }}
@@ -422,9 +428,10 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
           {canCopyScript && content !== null && (
             <CopyContentButton content={content} className="path-preview-btn" />
           )}
+          </>}
           <button className="path-preview-close" onClick={onClose}>×</button>
         </div>
-        {searchOpen && (
+        {!documentFile && searchOpen && (
           <div className="path-preview-search">
             <input
               ref={searchInputRef}
@@ -444,6 +451,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
           </div>
         )}
         <div className="path-preview-body" ref={bodyRef}>
+          {documentFile ? <DocumentPreview filePath={filePath} /> : <>
           {loading && <div className="path-preview-status">Loading...</div>}
           {openError && <div className="path-preview-status">{openError}</div>}
           {error && <div className="path-preview-status">{error}</div>}
@@ -461,6 +469,7 @@ export function FilePreviewModal({ filePath: rawFilePath, onClose }: FilePreview
               )
               : <HighlightedCode code={content} ext={getExt(filePath)} />
           )}
+          </>}
         </div>
       </div>
     </div>
@@ -502,8 +511,15 @@ export const LinkedText = memo(function LinkedText({ text }: LinkedTextProps) {
   const handleUrl = useCallback((url: string, e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    host.shell.openExternal(url)
-  }, [])
+    const href = resolveChatMarkdownHref(url, '')
+    if (!href) return
+    if (href.startsWith('file:')) {
+      const file = parseHostFileLink(href)
+      if (file) handleClick(file.path)
+    } else {
+      host.shell.openExternal(href)
+    }
+  }, [handleClick])
 
   const tokens = useMemo(() => typeof text === 'string' ? tokenize(text) : [], [text])
   if (typeof text !== 'string') return <>{text}</>

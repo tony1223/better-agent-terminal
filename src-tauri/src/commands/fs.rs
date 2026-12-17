@@ -496,19 +496,45 @@ pub async fn fs_upload_to_dir(
         .map_err(|err| format!("fs_upload_to_dir worker failed: {err}"))?
 }
 
+// A remote document is opened only after the user chooses a local copy in
+// the save dialog. Never pass a host-supplied path to the client's opener.
+#[cfg(feature = "desktop")]
+fn document_extension(name: &str) -> Result<String, String> {
+    let ext = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" | "doc" | "docx" => Ok(ext),
+        _ => Err("Only PDF and Word documents can be opened after download".into()),
+    }
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn fs_download_file(
     app: AppHandle,
     window: WebviewWindow,
     source_path: String,
+    open_document: Option<bool>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt as _;
+    use tauri_plugin_opener::OpenerExt as _;
 
-    let default_name = Path::new(&source_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "download".into());
+    let default_name = source_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .unwrap_or("download")
+        .to_owned();
+    let open_ext = if open_document == Some(true) {
+        Some(document_extension(&source_path)?)
+    } else {
+        None
+    };
     let remote = if is_remote_profile_window(&app, &window) {
         Some((
             app.state::<RustRemoteClientState>().inner().clone(),
@@ -531,6 +557,13 @@ pub async fn fs_download_file(
         let dest = file_path
             .into_path()
             .map_err(|_| "download: invalid save path".to_string())?;
+        if let Some(ext) = &open_ext {
+            if document_extension(&dest.to_string_lossy())? != *ext {
+                return Err(format!(
+                    "Save the document with its original .{ext} extension"
+                ));
+            }
+        }
 
         if let Some((remote_client, window_label)) = remote {
             stream_host_file_to_local(&remote_client, &window_label, &source_path, &dest)?;
@@ -542,10 +575,36 @@ pub async fn fs_download_file(
             }
             fs::copy(&abs, &dest).map_err(|err| format!("download: copy failed: {err}"))?;
         }
+        if open_ext.is_some() {
+            app_for_dialog
+                .opener()
+                .open_path(dest.to_string_lossy().into_owned(), None::<&str>)
+                .map_err(|err| {
+                    format!("Saved to {} but could not open it: {err}", dest.display())
+                })?;
+        }
         Ok(Some(dest.to_string_lossy().to_string()))
     })
     .await
     .map_err(|err| format!("fs_download_file worker failed: {err}"))?
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+fn open_download_only_accepts_word_and_pdf_extensions() {
+    assert_eq!(document_extension(r"C:\reports\申請.DOCX").unwrap(), "docx");
+    assert_eq!(document_extension("/reports/a.Pdf").unwrap(), "pdf");
+    assert_eq!(document_extension("legacy.doc").unwrap(), "doc");
+    for path in [
+        "a.pdf.exe",
+        "a.docx.lnk",
+        "a.docm",
+        "/x.pdf/tool",
+        "a.pdf ",
+        "a.pdf:stream",
+    ] {
+        assert!(document_extension(path).is_err());
+    }
 }
 
 fn stream_host_file_to_local(
@@ -554,48 +613,103 @@ fn stream_host_file_to_local(
     source_path: &str,
     dest: &Path,
 ) -> Result<(), String> {
-    use base64::Engine as _;
-    use std::io::Write as _;
-
-    let mut out =
-        fs::File::create(dest).map_err(|err| format!("download: create failed: {err}"))?;
-    let fail = |out: fs::File, reason: String| {
-        drop(out);
-        let _ = fs::remove_file(dest);
-        Err::<(), String>(reason)
-    };
-    let mut offset: u64 = 0;
-    loop {
-        let chunk = match remote_client.invoke(
+    save_download(dest, |offset| {
+        remote_client.invoke(
             window_label,
             "fs:download-read",
             vec![json!(source_path), json!(offset)],
             REMOTE_FS_TIMEOUT,
-        ) {
-            Ok(value) => value,
-            Err(err) => return fail(out, err),
-        };
+        )
+    })
+}
+
+// A disconnected host must not replace an existing document with a partial
+// copy. Publish the file only after the last chunk has been validated.
+fn save_download(
+    dest: &Path,
+    mut fetch: impl FnMut(u64) -> Result<Value, String>,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    let dir = dest
+        .parent()
+        .ok_or("download: missing destination directory")?;
+    let mut out = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|err| format!("download: create failed: {err}"))?;
+    let mut offset: u64 = 0;
+    let mut expected = None;
+    loop {
+        let chunk = fetch(offset)?;
+        if let Some(total) = chunk.get("totalBytes").and_then(Value::as_u64) {
+            if expected
+                .replace(total)
+                .is_some_and(|previous| previous != total)
+            {
+                return Err("download: file size changed during transfer".into());
+            }
+        }
         let data = chunk
             .get("dataBase64")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
-            Ok(bytes) => bytes,
-            Err(err) => return fail(out, format!("download: bad base64: {err}")),
-        };
-        if let Err(err) = out.write_all(&bytes) {
-            return fail(out, format!("download: write failed: {err}"));
-        }
+            .ok_or("download: missing chunk data")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .map_err(|err| format!("download: bad base64: {err}"))?;
+        out.write_all(&bytes)
+            .map_err(|err| format!("download: write failed: {err}"))?;
         offset += bytes.len() as u64;
         let eof = chunk
             .get("eof")
             .and_then(Value::as_bool)
             .unwrap_or(bytes.is_empty());
-        if eof || bytes.is_empty() {
+        if eof {
+            if expected.is_some_and(|total| total != offset) {
+                return Err("download: incomplete file".into());
+            }
             break;
         }
+        if bytes.is_empty() {
+            return Err("download: empty chunk before end of file".into());
+        }
     }
+    out.persist(dest)
+        .map_err(|err| format!("download: save failed: {err}"))?;
     Ok(())
+}
+
+#[test]
+fn download_keeps_existing_copy_until_all_bytes_arrive() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("申請.pdf");
+    fs::write(&dest, b"original").unwrap();
+    let first = json!({"dataBase64":"JVBE","totalBytes":5,"eof":false});
+    for failure in [
+        Err("disconnected".to_string()),
+        Ok(json!({"eof":true})),
+        Ok(json!({"dataBase64":"","eof":true})),
+        Ok(json!({"dataBase64":"Ri0=","eof":true,"totalBytes":7})),
+    ] {
+        assert!(save_download(&dest, |offset| {
+            if offset == 0 {
+                Ok(first.clone())
+            } else {
+                failure.clone()
+            }
+        })
+        .is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    save_download(&dest, |offset| {
+        if offset == 0 {
+            return Ok(first.clone());
+        }
+        assert_eq!(offset, 3);
+        Ok(json!({"dataBase64":"Ri0=","totalBytes":5,"eof":true}))
+    })
+    .unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"%PDF-");
 }
 
 pub(crate) fn fs_watch_native(app: HostContext, state: &FsWatcherState, dir_path: String) -> bool {

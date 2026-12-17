@@ -57,6 +57,7 @@ async function run() {
       if (cmd === 'settings_save') return undefined as unknown as T
       if (cmd === 'shell_open_external') return undefined as unknown as T
       if (cmd === 'shell_open_path') return undefined as unknown as T
+      if (cmd === 'fs_download_file') return null as unknown as T
       if (cmd === 'dialog_confirm') return true as unknown as T
       if (cmd === 'fs_read_file') return { content: 'hello' } as unknown as T
       if (cmd === 'settings_get_shell_path') return '/bin/zsh' as unknown as T
@@ -282,6 +283,8 @@ async function run() {
     await mod.host.settings.save('{"theme":"dark"}')
     await mod.host.shell.openExternal('https://example.com')
     await mod.host.shell.openPath('C:/Users/me/project')
+    assert.equal(await mod.host.fs.downloadFile('/host/report.pdf'), null)
+    assert.equal(await mod.host.fs.downloadAndOpenDocument('/host/申請.docx'), null)
     assert.equal(
       mod.host.shell.getPathForFile({ path: 'C:\\Users\\me\\drop' } as unknown as File),
       'C:\\Users\\me\\drop',
@@ -752,6 +755,8 @@ async function run() {
       { cmd: 'settings_save', args: { data: '{"theme":"dark"}' } },
       { cmd: 'shell_open_external', args: { url: 'https://example.com' } },
       { cmd: 'shell_open_path', args: { path: 'C:/Users/me/project' } },
+      { cmd: 'fs_download_file', args: { sourcePath: '/host/report.pdf' } },
+      { cmd: 'fs_download_file', args: { sourcePath: '/host/申請.docx', openDocument: true } },
       { cmd: 'dialog_confirm', args: { message: 'Proceed?', title: 'Heads up' } },
       { cmd: 'dialog_confirm', args: { message: 'Just a message', title: undefined } },
       { cmd: 'fs_read_file', args: { path: 'C:/Users/me/notes.txt' } },

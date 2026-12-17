@@ -37,7 +37,13 @@ renderer.image = function ({ href, text }: { href: string; text: string }) {
 const markdown = new Marked({ renderer, gfm: true, breaks: false })
 
 function renderMarkdown(text: string): string {
-  const rawHtml = markdown.parse(text) as string
+  const rawHtml = markdown.parse(text, {
+    walkTokens(token) {
+      if (token.type === 'link' && /^sandbox:/i.test(token.href)) {
+        token.href = resolveMarkdownPreviewHref(token.href, '') ?? ''
+      }
+    },
+  }) as string
   return DOMPurify.sanitize(rawHtml, {
     ADD_TAGS: ['input'],
     ADD_ATTR: ['checked', 'disabled', 'type', 'data-external-link'],

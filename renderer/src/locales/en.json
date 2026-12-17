@@ -21,6 +21,8 @@
     "preview": "Preview",
     "openContainingFolder": "Open Containing Folder",
     "openFile": "Open File",
+    "downloadAndOpen": "Download and open",
+    "documentUnavailable": "Document preview unavailable. Try downloading a copy.",
     "downloadFile": "Download a copy"
   },
 

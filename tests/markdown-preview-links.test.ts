@@ -95,6 +95,21 @@ assert.equal(events.at(-1)!.detail.path, 'D:/中文/檔案.ts')
 assert.equal(events.at(-1)!.detail.line, 12)
 assert.equal(events.at(-1)!.detail.column, 3)
 assert.equal(resolveChatMarkdownHref('relative.md', ''), null)
+const documents = chatParser.parse('- [下載 Word 申請單](sandbox:/var/agents/easyflow/申請%20單.docx)\n- [下載 PDF 預覽](./預覽.pdf)') as string
+const links = [...documents.matchAll(/href="([^"]+)"/g)]
+assert.equal(links.length, 2)
+openChatMarkdownLink(links[0][1])
+assert.equal(events.at(-1)!.type, 'preview-file')
+assert.equal(events.at(-1)!.detail.path, '/var/agents/easyflow/申請 單.docx')
+openChatMarkdownLink(links[1][1])
+assert.equal(events.at(-1)!.detail.path, 'C:/workspaces/project/預覽.pdf')
+assert.equal(resolve('sandbox:/C:/test/report.doc'), 'file:///C:/test/report.doc')
+assert.equal(resolveChatMarkdownHref('sandbox:/tmp/report.pdf', ''), 'file:///tmp/report.pdf')
+for (const href of ['sandbox://server/file', 'sandbox:/%2Fserver/file', 'sandbox:relative.doc', 'sandbox:/%5Cserver/file', 'sandbox:/test%00.pdf']) {
+  assert.equal(resolveChatMarkdownHref(href, chatCwd), null)
+  assert.equal(resolve(href), null)
+}
+openChatMarkdownLink('file:///malformed%AA.pdf')
 for (const invalid of ['javascript:alert(1)', 'data:text/html,hello', 'tauri://localhost/report']) {
   assert.equal(resolveChatMarkdownHref(invalid, chatCwd), null)
 }

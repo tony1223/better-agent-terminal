@@ -260,9 +260,31 @@
   object-fit: contain;
 }
 
-.file-preview-pdf {
-  width: 100%;
+.document-preview {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
   height: 100%;
+  min-height: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.document-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+}
+
+.document-preview iframe {
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  border: none;
 }
 
 /* Git Panel - column layout with optional path selector */

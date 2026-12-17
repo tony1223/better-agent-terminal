@@ -19,6 +19,8 @@
     "preview": "预览",
     "openContainingFolder": "打开文件所在文件夹",
     "openFile": "打开文件",
+    "downloadAndOpen": "下载并打开",
+    "documentUnavailable": "无法预览文档，请尝试下载副本。",
     "downloadFile": "下载副本"
   },
   "app": {

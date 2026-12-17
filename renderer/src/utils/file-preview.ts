@@ -53,7 +53,7 @@ export const EXT_TO_LANG: Record<string, string> = {
   ini: 'ini', conf: 'ini', cfg: 'ini',
 }
 
-export type PreviewKind = 'text' | 'image' | 'pdf'
+export type PreviewKind = 'text' | 'image' | 'pdf' | 'word'
 
 /** Extensions whose "rendered" mode is something other than highlighted source.
  *  Each of these gets a Preview/Source toggle. */
@@ -67,7 +67,25 @@ export function canPreview(nameOrPath: string, isProcfile = false): PreviewKind 
   if (TEXT_EXTS.has(ext)) return 'text'
   if (IMAGE_EXTS.has(ext)) return 'image'
   if (ext === 'pdf') return 'pdf'
+  if (ext === 'doc' || ext === 'docx') return 'word'
   return null
+}
+
+export function isDocumentFile(path: string): boolean {
+  const kind = canPreview(path)
+  return kind === 'pdf' || kind === 'word'
+}
+
+// Older hosts label arbitrary bytes image/png. Only embed an actual PDF,
+// under a fixed MIME type. Other documents go through the native opener.
+export function pdfBlob(dataUrl: string): Blob {
+  const prefix = /^data:[^,]*;base64,/i.exec(dataUrl)
+  if (!prefix) throw new Error('Invalid PDF response')
+  const bytes = atob(dataUrl.slice(prefix[0].length))
+  if (!bytes.startsWith('%PDF-')) throw new Error('Invalid PDF header')
+  const buffer = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i++) buffer[i] = bytes.charCodeAt(i)
+  return new Blob([buffer], { type: 'application/pdf' })
 }
 
 /** Shell/script files, which get a "copy the whole script" button in the

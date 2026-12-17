@@ -643,6 +643,8 @@ function createTauriHost(): BatAppAPI {
       // Resolves with the saved path, or null when the user cancels.
       downloadFile: (sourcePath: string) =>
         getInvoke()<string | null>('fs_download_file', { sourcePath }),
+      downloadAndOpenDocument: (sourcePath: string) =>
+        getInvoke()<string | null>('fs_download_file', { sourcePath, openDocument: true }),
       watch: (dirPath: string) => getInvoke()<boolean>('fs_watch', { dirPath }),
       unwatch: (dirPath: string) => getInvoke()<boolean>('fs_unwatch', { dirPath }),
       onChanged: (callback: (dirPath: string) => void) =>

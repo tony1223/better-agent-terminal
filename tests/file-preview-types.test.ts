@@ -9,6 +9,8 @@ import {
   getFileExt,
   getRichPreviewKind,
   isScriptFile,
+  isDocumentFile,
+  pdfBlob,
 } from '../renderer/src/utils/file-preview'
 
 // getFileExt
@@ -36,6 +38,16 @@ import {
   }
   assert.equal(canPreview('photo.png'), 'image')
   assert.equal(canPreview('paper.pdf'), 'pdf')
+  assert.equal(canPreview('報告.DOCX'), 'word')
+  assert.equal(canPreview('old.doc'), 'word')
+  assert.equal(isDocumentFile('/host/report.PDF'), true)
+  assert.equal(isDocumentFile('report.docx'), true)
+  assert.equal(isDocumentFile('report.docx.exe'), false)
+  const pdf = pdfBlob('data:image/png;base64,' + btoa('%PDF-1.7\n'))
+  assert.equal(pdf.type, 'application/pdf')
+  assert.equal(pdf.size, 9)
+  assert.throws(() => pdfBlob('data:application/pdf;base64,' + btoa('<html>')))
+  assert.throws(() => pdfBlob('file:///test.pdf'))
   assert.equal(canPreview('archive.zip'), null)
   assert.equal(canPreview('a.out'), null)
   // Procfiles have no extension, so the caller supplies the classification.

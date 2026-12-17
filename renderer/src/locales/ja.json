@@ -21,6 +21,8 @@
     "preview": "プレビュー",
     "openContainingFolder": "ファイルの場所を開く",
     "openFile": "ファイルを開く",
+    "downloadAndOpen": "ダウンロードして開く",
+    "documentUnavailable": "プレビューできません。コピーをダウンロードしてください。",
     "downloadFile": "コピーをダウンロード"
   },
   "app": {

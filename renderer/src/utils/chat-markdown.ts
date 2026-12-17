@@ -3,7 +3,7 @@ import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { WeightedLruCache } from './weighted-lru-cache'
 import { renderMermaidCodeBlock } from './markdown-mermaid'
-import { resolveChatMarkdownHref } from './markdown-preview-links'
+import { parseHostFileLink, resolveChatMarkdownHref } from './markdown-preview-links'
 
 // File preview has its own renderer. Never depend on import order changing the
 // global marked singleton underneath the chat renderer and its HTML cache.
@@ -19,7 +19,7 @@ const PATH_LINK_EXTS = [
   'ts', 'tsx', 'js', 'jsx', 'json', 'jsonl', 'css', 'scss', 'less', 'html', 'htm',
   'md', 'mdx', 'txt', 'yml', 'yaml', 'toml', 'xml', 'svg', 'sh', 'bash', 'zsh',
   'py', 'rb', 'go', 'rs', 'java', 'c', 'cpp', 'h', 'hpp', 'cs', 'csproj', 'sln',
-  'slnx', 'fs', 'fsproj', 'vue', 'svelte', 'sql', 'graphql', 'log',
+  'slnx', 'fs', 'fsproj', 'vue', 'svelte', 'sql', 'graphql', 'log', 'pdf', 'docx', 'doc',
 ]
 const PATH_LINK_DIRS = [
   'src', 'app', 'lib', 'components', 'pages', 'routes', 'frontend', 'backend', 'electron',
@@ -162,25 +162,11 @@ export function renderChatMarkdown(text: string, cwd: string, options: { cache?:
 }
 
 export function openChatMarkdownLink(href: string): void {
-  if (href.startsWith('file://')) {
-    try {
-      const url = new URL(href)
-      let filePath = decodeURIComponent(url.pathname)
-      if (/^\/[A-Za-z]:\//.test(filePath)) filePath = filePath.slice(1)
-      if (url.hostname && url.hostname !== 'localhost') filePath = `//${url.hostname}${filePath}`
-      const lineMatch = url.hash.match(/(?:^#|[&#])line=(\d+)(?:[&#]column=(\d+))?/)
-      const detail = {
-        path: filePath,
-        line: lineMatch ? Number(lineMatch[1]) : undefined,
-        column: lineMatch?.[2] ? Number(lineMatch[2]) : undefined,
-        fragment: !lineMatch && url.hash ? url.hash : undefined,
-      }
-      const eventName = /\.mdx?$/i.test(filePath) ? 'preview-markdown' : 'preview-file'
-      window.dispatchEvent(new CustomEvent(eventName, { detail }))
-      return
-    } catch {
-      // fall through to openExternal
-    }
+  const detail = parseHostFileLink(href)
+  if (detail) {
+    const eventName = /\.mdx?$/i.test(detail.path) ? 'preview-markdown' : 'preview-file'
+    window.dispatchEvent(new CustomEvent(eventName, { detail }))
+    return
   }
-  host.shell.openExternal(href)
+  if (/^(?:https?|mailto|tel|ftps?):/i.test(href)) host.shell.openExternal(href)
 }

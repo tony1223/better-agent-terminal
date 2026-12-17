@@ -9,11 +9,19 @@ export function resolveChatMarkdownHref(href: string, cwd: string): string | nul
 }
 
 function resolveMarkdownHref(href: string, source: string, fromDirectory: boolean): string | null {
-  const raw = href.trim()
+  let raw = href.trim()
   if (!raw) return null
   if (raw.startsWith('#')) return raw
   if (/^(?:https?|mailto|tel|ftps?):/i.test(raw)) return raw
   if (raw.startsWith('//')) return `https:${raw}`
+
+  // Codex artifacts refer to absolute paths on the session host. Convert
+  // before HTML sanitization without allowing a new external URI scheme.
+  if (/^sandbox:/i.test(raw)) {
+    const path = raw.slice('sandbox:'.length)
+    if (!/^\/[^/]/.test(path) || /[\\\x00-\x1f]|%(?:00|2f|5c)/i.test(path)) return null
+    raw = 'file://' + path
+  }
 
   const windowsPath = /^[A-Za-z]:[\\/]/.test(raw)
   if (!windowsPath && /^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw) && !/^file:/i.test(raw)) return null
@@ -44,6 +52,24 @@ function resolveMarkdownHref(href: string, source: string, fromDirectory: boolea
     }
     if (!fromDirectory && sourceUrl && url.host === sourceUrl.host && url.pathname === sourceUrl.pathname) return url.hash || '#'
     return url.href
+  } catch {
+    return null
+  }
+}
+
+export function parseHostFileLink(href: string) {
+  if (!/^file:\/\//i.test(href)) return null
+  try {
+    const url = new URL(href)
+    let path = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:\/)/, '$1')
+    if (url.hostname && url.hostname !== 'localhost') path = '//' + url.hostname + path
+    const line = url.hash.match(/(?:^#|[&#])line=(\d+)(?:[&#]column=(\d+))?/)
+    return {
+      path,
+      line: line ? Number(line[1]) : undefined,
+      column: line?.[2] ? Number(line[2]) : undefined,
+      fragment: !line && url.hash ? url.hash : undefined,
+    }
   } catch {
     return null
   }
