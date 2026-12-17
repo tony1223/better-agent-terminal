@@ -480,6 +480,8 @@ pub fn workspace_detach(
                 }
             };
 
+            #[cfg(windows)]
+            crate::windows_drop::install(&detached_window);
             let close_app = schedule_app.clone();
             let close_workspace_id = build_workspace_id.clone();
             detached_window.on_window_event(move |event| {

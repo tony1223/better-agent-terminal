@@ -455,6 +455,8 @@ fn request_profile_window_close_decision(app: &AppHandle, window_id: &str) {
 
 #[cfg(feature = "desktop")]
 pub fn attach_window_lifecycle(window: &WebviewWindow) {
+    #[cfg(windows)]
+    crate::windows_drop::install(window);
     let app = window.app_handle().clone();
     let window_id = window.label().to_string();
     window.on_window_event(move |event| {

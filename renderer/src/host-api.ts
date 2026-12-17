@@ -12,6 +12,7 @@ import { formatError, setRemoteErrorHost } from './utils/resume-recovery'
 // so older shells keep working. We never fall back silently.
 
 import { dispatchTauriNativeDrop } from './utils/tauri-native-drop'
+import i18next from 'i18next'
 
 type BatAppAPI = any
 
@@ -147,8 +148,12 @@ function installTauriDropPathCache(api: BatAppAPI): void {
   if (tauriDropPathListenerInstalled) return
   tauriDropPathListenerInstalled = true
   import('@tauri-apps/api/webview')
-    .then(({ getCurrentWebview }) =>
-      getCurrentWebview().onDragDropEvent(event => {
+    .then(({ getCurrentWebview }) => {
+      const webview = getCurrentWebview()
+      void webview.listen('bat:mail-drop-error', () => {
+        window.alert(i18next.t('common.mailDropFailed'))
+      }).catch(() => {})
+      return webview.onDragDropEvent(event => {
         const payload = event.payload
         const position = 'position' in payload ? payload.position : null
         const scale = typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0
@@ -166,7 +171,8 @@ function installTauriDropPathCache(api: BatAppAPI): void {
         void api.debug.log('[tauri:drag-drop]', {
           paths: paths.length,
         }).catch(() => {})
-      }))
+      })
+    })
     .catch(() => {})
 }
 

@@ -1,5 +1,6 @@
 {
   "common": {
+    "mailDropFailed": "無法附加郵件。每次最多可拖入 10 封 .msg 或 .eml，每封上限 64 MiB。也可以先把郵件存成檔案再拖入。",
     "page": "頁數",
     "nextPage": "下一頁",
     "previousPage": "上一頁",

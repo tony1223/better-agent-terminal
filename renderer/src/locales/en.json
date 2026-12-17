@@ -1,5 +1,6 @@
 {
   "common": {
+    "mailDropFailed": "Could not attach the email. Drop up to 10 .msg or .eml files, each 64 MiB or smaller. You can also save the email first and drag the file here.",
     "page": "Page",
     "nextPage": "Next",
     "previousPage": "Previous",

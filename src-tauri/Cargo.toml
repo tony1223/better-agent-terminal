@@ -91,6 +91,14 @@ rustls = { version = "0.23.40", default-features = false, features = ["ring", "s
 # Direct WinRT toasts on Windows so a click can bring the BAT window back
 # (tauri-plugin-notification's desktop path has no activation callback).
 tauri-winrt-notification = "0.7"
+# WebView2 file drops, including Outlook's OLE virtual files.
+windows = { version = "0.61", optional = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Globalization",
+    "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange",
+    "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices",
+    "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = { version = "0.61", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
 
 # We keep the application small for the first release: the host commands we
@@ -107,6 +115,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", 
 # migrated behind `host_context::HostContext` first.
 default = ["desktop"]
 desktop = [
+    "dep:windows",
+    "dep:windows-core",
     "dep:tauri",
     "dep:tauri-plugin-opener",
     "dep:tauri-plugin-dialog",
