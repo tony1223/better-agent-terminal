@@ -2,6 +2,7 @@ import type { ClaudeMessage, ClaudeToolCall } from '../types/claude-agent'
 
 export interface SessionMeta {
   model?: string
+  turnBlueModel?: string | null
   sdkSessionId?: string
   cwd?: string
   totalCost: number

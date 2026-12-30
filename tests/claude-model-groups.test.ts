@@ -11,6 +11,7 @@ import {
 import {
   CODEX_MODELS,
   DEFAULT_CODEX_MODEL,
+  codexBlueSuffix,
   codexModelValueForRow,
   groupCodexModelRows,
   splitCodexModelSelection,
@@ -18,18 +19,15 @@ import {
 
 function main() {
   assert.equal(DEFAULT_CODEX_MODEL, 'gpt-6-sol')
+  const gpt6 = [
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
+    'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+  ]
+  const olderModels = ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'codex-mini-latest']
   assert.deepEqual(
-    CODEX_MODELS.slice(0, 19).map(model => model.value),
-    [
-      'gpt-6.3-astra', 'gpt-6.3-astra:272k', 'gpt-6.3-astra:872k',
-      'gpt-6.2-astra', 'gpt-6.2-astra:272k', 'gpt-6.2-astra:872k',
-      'gpt-6.1-sol', 'gpt-6.1-sol:272k', 'gpt-6.1-sol:872k',
-      'gpt-6-astra', 'gpt-6-astra:272k', 'gpt-6-astra:872k',
-      'gpt-6-sol', 'gpt-6-sol:272k', 'gpt-6-sol:872k',
-      'gpt-6-luna', 'gpt-6-luna:272k', 'gpt-6-luna:872k',
-      'gpt-5.6-sol',
-    ],
-    'the Codex picker should show GPT-6.3 Astra first, followed by the existing models',
+    CODEX_MODELS.map(model => model.value),
+    [...gpt6.flatMap(id => [id, id + ':272k', id + ':872k']), ...olderModels],
+    'Codex should list GPT-6 presets in order and omit removed legacy models',
   )
   assert.ok(CODEX_MODELS.every(model => typeof model.description === 'string' && model.description.length > 0))
 
@@ -40,28 +38,38 @@ function main() {
   assert.deepEqual(splitCodexModelSelection('gpt-6-astra'), { model: 'gpt-6-astra', contextWindow: null })
   assert.deepEqual(splitCodexModelSelection('vendor:model'), { model: 'vendor:model', contextWindow: null })
 
+  const eligible = new Set(['gpt-6-sol'])
+  assert.equal(codexBlueSuffix('gpt-6-sol:872k', eligible), ' (blue)')
+  assert.equal(codexBlueSuffix('gpt-6.2-sol', eligible), '')
+  assert.equal(codexBlueSuffix('gpt-6-sol', new Set()), '')
+  const turn = { model: 'gpt-6-sol', isStreaming: true, turnBlueModel: 'gpt-6-sol' }
+  assert.equal(codexBlueSuffix('gpt-6-sol', new Set(), turn), ' (blue)', 'changing settings cannot change the running turn')
+  assert.equal(codexBlueSuffix('gpt-6-sol', eligible, { ...turn, turnBlueModel: null }), '', 'host fallback must override preview')
+
   // Codex rows: each GPT-6 model collapses to one row with Default / 272K /
   // 872K pills, everything from GPT-5.6 Sol down stays a plain single row.
   const codexRows = groupCodexModelRows(CODEX_MODELS.map(model => ({ ...model, source: 'builtin' })))
-  assert.deepEqual(codexRows.slice(0, 7).map(row => row.key), ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol'])
+  assert.deepEqual(codexRows.map(row => row.key), [...gpt6, ...olderModels])
   assert.equal(codexRows[0].label, 'GPT-6.3 Astra')
   assert.equal(codexRows[1].label, 'GPT-6.2 Astra')
   assert.deepEqual(
     codexRows[0].options.map(option => [option.label, option.value, option.contextWindow]),
     [['Default', 'gpt-6.3-astra', null], ['272K', 'gpt-6.3-astra:272k', 272_000], ['872K', 'gpt-6.3-astra:872k', 872_000]],
   )
-  assert.deepEqual(codexRows.slice(0, 6).map(row => row.options.length), [3, 3, 3, 3, 3, 3], 'every GPT-6 row carries window pills')
-  assert.deepEqual(codexRows.slice(6).map(row => row.options.length), codexRows.slice(6).map(() => 0),
+  assert.deepEqual(codexRows.slice(0, gpt6.length).map(row => row.options.length), gpt6.map(() => 3),
+    'every GPT-6 row carries window pills')
+  assert.ok(codexRows.slice(gpt6.length).every(row => row.options.length === 0),
     'rows from GPT-5.6 Sol down carry no window pills')
-  assert.equal(codexRows.length, CODEX_MODELS.length - 12, 'six GPT-6 preset pairs collapse into their rows')
   const codexGrouped = codexRows.flatMap(row => (row.options.length > 0 ? row.options.map(o => o.value) : [row.key]))
   assert.deepEqual([...codexGrouped].sort(), [...CODEX_MODELS.map(m => m.value)].sort(), 'grouping must preserve every Codex id')
   assert.equal(codexModelValueForRow(codexRows[0], 872_000), 'gpt-6.3-astra:872k', 'carry the window when the row offers it')
   assert.equal(codexModelValueForRow(codexRows[0], undefined), 'gpt-6.3-astra', 'no carried window → Default pill')
   assert.equal(codexModelValueForRow(codexRows[0], null), 'gpt-6.3-astra')
   assert.equal(codexModelValueForRow(codexRows[1], 872_000), 'gpt-6.2-astra:872k', 'GPT-6.2 Astra carries the window too')
-  assert.equal(codexModelValueForRow(codexRows[2], 872_000), 'gpt-6.1-sol:872k', 'GPT-6.1 Sol carries the window too')
-  assert.equal(codexModelValueForRow(codexRows[6], 872_000), 'gpt-5.6-sol', 'plain rows ignore the carried window')
+  for (const row of codexRows.slice(2, gpt6.length)) {
+    assert.equal(codexModelValueForRow(row, 872_000), row.key + ':872k')
+  }
+  assert.equal(codexModelValueForRow(codexRows[gpt6.length], 872_000), 'gpt-5.6-sol', 'plain rows ignore the carried window')
 
   const rows = groupClaudeModelRows(CLAUDE_BUILTIN_MODELS)
 

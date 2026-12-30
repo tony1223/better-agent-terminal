@@ -104,6 +104,8 @@
     "customModelPlaceholder": "モデル ID を入力",
     "defaultClaudeModel": "既定の Claude モデル",
     "defaultClaudeModelHint": "新しい Claude エージェントセッションで使用するモデル。「エージェントの既定」は、BAT が Claude 自身の既定を上書きしないことを意味します。",
+    "codexBlueMode": "Codex で Daybreak Blue モードを優先",
+    "codexBlueModeHint": "ターンごとにアカウントとモデルの権限を確認します。対応モデルには (blue) が表示され、Blue モードが適用されます。それ以外は標準モードを使用します。",
     "defaultCodexModel": "既定の Codex モデル",
     "defaultCodexModelHint": "新しい Codex エージェントセッションで使用するモデル。「エージェントの既定」は、BAT が Codex ランタイムの既定を使用することを意味します。",
     "defaultEffort": "既定の労力レベル",

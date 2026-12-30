@@ -42,10 +42,8 @@ const PENDING_TURN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MSG_BUFFER_CAP: usize = 300;
 const DEFAULT_CODEX_CONTEXT_WINDOW: u64 = 1_000_000;
 const GPT_5_6_CONTEXT_WINDOW_FALLBACK: u64 = 353_400;
-// Codex CLI 0.159.x bundled catalog value for the whole GPT-6 family (Astra,
-// 6.1 Sol, Sol, Luna). The API model pages advertise 1,050,000 but Codex itself
-// runs them on this window; the app-server reports the authoritative number in
-// token usage updates.
+// Initial estimates from the Codex 0.177.3 catalog. Token usage updates
+// supply the actual context window for the running thread.
 const GPT_6_CONTEXT_WINDOW_FALLBACK: u64 = 272_000;
 const DEFAULT_CODEX_REASONING_SUMMARY: &str = "auto";
 const COMMAND_OUTPUT_EMIT_INTERVAL: Duration = Duration::from_millis(100);
@@ -251,6 +249,16 @@ impl CodexConnection {
                 Err(format!("codex app-server request timed out: {method}"))
             }
         }
+    }
+
+    // The catalog belongs to the authenticated app-server, not to BAT's
+    // built-in picker. Never infer access from a model name or another login.
+    fn blue_models(&self, app: &HostContext) -> Result<Vec<String>, String> {
+        let page = self.request_logged(
+            app, "daybreak", "model/list", json!({ "limit": 100, "includeHidden": false }),
+            Duration::from_secs(5),
+        )?;
+        Ok(blue_models_from_catalog(&page))
     }
 
     fn request_logged(
@@ -490,6 +498,7 @@ struct CodexSession {
     fast_mode: bool,
     fast_mode_epoch: u64,
     turn_fast_mode: bool,
+    turn_blue_model: Option<String>,
     fast_mode_data_dir: Option<PathBuf>,
     context_window: u64,
     start_time: Instant,
@@ -634,6 +643,7 @@ impl CodexSession {
             "codexApprovalPolicy": self.approval_policy,
             "effort": self.effort,
             "fastMode": fast_mode,
+            "turnBlueModel": self.turn_blue_model.as_ref().filter(|_| self.is_running),
             "fastModePending": fast_mode != self.turn_fast_mode,
             "supportsFastMode": supports_codex_fast_mode(&self.model),
             "fastModeAllowed": fast_mode_allowed,
@@ -762,18 +772,9 @@ fn codex_context_window_for_model(model: &str) -> u64 {
     match codex_base_model(model) {
         // The app-server reports the authoritative value in token usage updates.
         // Keep this fallback accurate before the first update arrives.
-        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => GPT_6_CONTEXT_WINDOW_FALLBACK,
+        "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6.1-sol" => 500_000,
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" => GPT_6_CONTEXT_WINDOW_FALLBACK,
         "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => GPT_5_6_CONTEXT_WINDOW_FALLBACK,
-        "gpt-5.5"
-        | "gpt-5.4"
-        | "gpt-5.4-mini"
-        | "gpt-5.3-codex"
-        | "gpt-5.3-codex-spark"
-        | "codex-mini-latest"
-        | "o4-mini"
-        | "o3"
-        | "gpt-4.1" => DEFAULT_CODEX_CONTEXT_WINDOW,
-        _ if model.starts_with("gpt-5.") => DEFAULT_CODEX_CONTEXT_WINDOW,
         _ => DEFAULT_CODEX_CONTEXT_WINDOW,
     }
 }
@@ -1131,27 +1132,29 @@ fn write_codex_account_state(app: &HostContext, state: &CodexAccountState) -> Re
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UnifiedSettingsProbe {
+struct CodexSettingsProbe {
     // `None` (absent) means "use the default" — unified mode is ON by default;
     // it is only disabled when the user explicitly sets it to `false`.
     #[serde(default)]
     codex_unified_accounts: Option<bool>,
     #[serde(default)]
     codex_shared_home: Option<String>,
+    #[serde(default)]
+    codex_blue_mode: bool,
 }
 
-fn read_unified_settings(app: &HostContext) -> UnifiedSettingsProbe {
+fn read_codex_settings(app: &HostContext) -> CodexSettingsProbe {
     let Some(dir) = app.data_dir_opt() else {
-        return UnifiedSettingsProbe::default();
+        return CodexSettingsProbe::default();
     };
     let Ok(raw) = fs::read_to_string(dir.join("settings.json")) else {
-        return UnifiedSettingsProbe::default();
+        return CodexSettingsProbe::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
 pub(crate) fn codex_unified_enabled(app: &HostContext) -> bool {
-    read_unified_settings(app)
+    read_codex_settings(app)
         .codex_unified_accounts
         .unwrap_or(true)
 }
@@ -1159,7 +1162,7 @@ pub(crate) fn codex_unified_enabled(app: &HostContext) -> bool {
 /// The single runtime CODEX_HOME used in unified mode. Defaults to `~/.codex`
 /// (mirrors Claude using the real `~/.claude`); overridable via `codexSharedHome`.
 fn shared_home(app: &HostContext) -> Option<PathBuf> {
-    let probe = read_unified_settings(app);
+    let probe = read_codex_settings(app);
     if let Some(custom) = probe.codex_shared_home.filter(|s| !s.trim().is_empty()) {
         let path = PathBuf::from(custom.trim());
         if path.is_absolute() {
@@ -2078,6 +2081,36 @@ fn build_turn_input(prompt: &str, images: Vec<String>, audio_paths: &[String]) -
     Ok((Value::Array(items), temp_image_paths))
 }
 
+fn blue_models_from_catalog(page: &Value) -> Vec<String> {
+    page["data"].as_array().into_iter().flatten().filter_map(|entry| {
+        let programs = &entry["availableAccessPrograms"];
+        if entry["hidden"] == true
+            || programs["daybreakAvailability"].as_str().is_some_and(|s| s != "available")
+            || !programs["cyber"].as_array()?.iter().any(|p| p == "daybreakBlue")
+        {
+            return None;
+        }
+        entry["model"].as_str().map(str::to_owned)
+    }).collect()
+}
+
+fn use_blue_for_turn(enabled: bool, model: &str, lookup: impl FnOnce() -> Result<Vec<String>, String>) -> bool {
+    let base = codex_base_model(model);
+    enabled && provider_for_model(base).is_none()
+        && lookup().is_ok_and(|models| models.iter().any(|id| id == base))
+}
+
+// A resumed thread may remember a previous choice. Explicitly select standard
+// on general-purpose models when Blue is off, leaving other providers alone.
+fn apply_blue_mode(params: &mut Value, blue: bool) {
+    let model = params["model"].as_str().unwrap_or_default();
+    if blue {
+        params["cyberAccessProgram"] = json!("daybreakBlue");
+    } else if (model.starts_with("gpt-6") || model.starts_with("gpt-5.6")) && !model.contains("-cyber") {
+        params["cyberAccessProgram"] = json!("standard");
+    }
+}
+
 fn build_turn_start_params(
     thread_id: &str,
     input: Value,
@@ -2125,7 +2158,8 @@ fn provider_for_model(model: &str) -> Option<&'static str> {
 }
 
 fn supports_codex_fast_mode(model: &str) -> bool {
-    matches!(codex_base_model(model), "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
+    matches!(codex_base_model(model), "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
+        | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna"
         | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5")
 }
 
@@ -3223,7 +3257,13 @@ impl CodexAppServerState {
             json!({ "value": "gpt-6.2-astra", "displayName": "GPT-6.2 Astra", "description": "Most capable - complex, demanding work", "source": "builtin" }),
             json!({ "value": "gpt-6.2-astra:272k", "displayName": "GPT-6.2 Astra (272K)", "description": "GPT-6.2 Astra - 272K context window", "source": "builtin" }),
             json!({ "value": "gpt-6.2-astra:872k", "displayName": "GPT-6.2 Astra (872K)", "description": "GPT-6.2 Astra - 872K context window", "source": "builtin" }),
-            json!({ "value": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol", "description": "Latest workhorse - coding and everyday work", "source": "builtin" }),
+            json!({ "value": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "description": "Fast - coding and everyday work", "source": "builtin" }),
+            json!({ "value": "gpt-6.2-sol:272k", "displayName": "GPT-6.2 Sol (272K)", "description": "GPT-6.2 Sol - 272K context window", "source": "builtin" }),
+            json!({ "value": "gpt-6.2-sol:872k", "displayName": "GPT-6.2 Sol (872K)", "description": "GPT-6.2 Sol - 872K context window", "source": "builtin" }),
+            json!({ "value": "gpt-6.1-terra", "displayName": "GPT-6.1 Terra", "description": "Efficient - visual understanding and computer use", "source": "builtin" }),
+            json!({ "value": "gpt-6.1-terra:272k", "displayName": "GPT-6.1 Terra (272K)", "description": "GPT-6.1 Terra - 272K context window", "source": "builtin" }),
+            json!({ "value": "gpt-6.1-terra:872k", "displayName": "GPT-6.1 Terra (872K)", "description": "GPT-6.1 Terra - 872K context window", "source": "builtin" }),
+            json!({ "value": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol", "description": "Workhorse - coding and everyday work", "source": "builtin" }),
             json!({ "value": "gpt-6.1-sol:272k", "displayName": "GPT-6.1 Sol (272K)", "description": "GPT-6.1 Sol - 272K context window", "source": "builtin" }),
             json!({ "value": "gpt-6.1-sol:872k", "displayName": "GPT-6.1 Sol (872K)", "description": "GPT-6.1 Sol - 872K context window", "source": "builtin" }),
             json!({ "value": "gpt-6-astra", "displayName": "GPT-6 Astra", "description": "Most capable - complex, demanding work", "source": "builtin" }),
@@ -3238,15 +3278,8 @@ impl CodexAppServerState {
             json!({ "value": "gpt-5.6-sol", "displayName": "GPT-5.6 Sol", "description": "Older generation - upgrade path is GPT-6 Sol", "source": "builtin" }),
             json!({ "value": "gpt-5.6-terra", "displayName": "GPT-5.6 Terra", "description": "Older generation - balanced workhorse", "source": "builtin" }),
             json!({ "value": "gpt-5.6-luna", "displayName": "GPT-5.6 Luna", "description": "Older generation - fast, repeatable work", "source": "builtin" }),
-            json!({ "value": "gpt-5.3-codex-spark", "displayName": "GPT-5.3 Codex Spark", "description": "Retired from Codex on 2026-09-14", "source": "builtin" }),
             json!({ "value": "gpt-5.5", "displayName": "GPT-5.5", "description": "Legacy - API-key authentication only", "source": "builtin" }),
-            json!({ "value": "gpt-5.4", "displayName": "GPT-5.4", "description": "Legacy - API-key authentication only", "source": "builtin" }),
-            json!({ "value": "gpt-5.4-mini", "displayName": "GPT-5.4 Mini", "description": "Legacy - API-key authentication only", "source": "builtin" }),
-            json!({ "value": "gpt-5.3-codex", "displayName": "GPT-5.3 Codex", "description": "Legacy - API-key authentication only", "source": "builtin" }),
             json!({ "value": "codex-mini-latest", "displayName": "Codex Mini", "description": "codex-mini - optimized for code", "source": "builtin" }),
-            json!({ "value": "o4-mini", "displayName": "o4-mini", "description": "OpenAI o4-mini - fast reasoning", "source": "builtin" }),
-            json!({ "value": "o3", "displayName": "o3", "description": "OpenAI o3 - reasoning model", "source": "builtin" }),
-            json!({ "value": "gpt-4.1", "displayName": "GPT-4.1", "description": "OpenAI GPT-4.1", "source": "builtin" }),
         ];
         // Sakana/Fugu provider models — experimental, only listed when BAT_DEBUG
         // is on. Selecting one routes thread/start through provider "sakana"
@@ -3271,6 +3304,13 @@ impl CodexAppServerState {
 
     pub fn supported_approval_policies(&self) -> Value {
         json!(["untrusted", "on-request", "never"])
+    }
+
+    pub fn blue_models(&self, app: &HostContext) -> Result<Vec<String>, String> {
+        if !read_codex_settings(app).codex_blue_mode {
+            return Ok(Vec::new());
+        }
+        self.ensure_connection(app)?.blue_models(app)
     }
 
     pub fn account_info(&self, app: &HostContext) -> Value {
@@ -5244,6 +5284,7 @@ impl CodexAppServerState {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: app.data_dir_opt(),
             context_window: codex_context_window_for_model(&model),
             start_time: Instant::now(),
@@ -5543,6 +5584,7 @@ impl CodexAppServerState {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: app.data_dir_opt(),
             context_window,
             start_time: Instant::now(),
@@ -5819,6 +5861,11 @@ impl CodexAppServerState {
                 return Err(bridge_error(err));
             }
         };
+        // Query the connection that will run this turn, outside the session lock.
+        // Older runtimes and unavailable catalogs fall back to standard mode.
+        let blue_mode = use_blue_for_turn(read_codex_settings(app).codex_blue_mode, &model, || {
+            connection.blue_models(app)
+        });
         let takeover_turns = self.take_thread_ownership(app, &thread_id, &session_id);
         let mut turns_to_remember: Vec<String> = Vec::new();
         for turn_id in takeover_turns {
@@ -5893,6 +5940,7 @@ impl CodexAppServerState {
             session.is_resting = false;
             session.active_turn_id = None;
             session.active_turn_started = false;
+            session.turn_blue_model = blue_mode.then(|| model.clone());
             session.num_turns += 1;
             let local_turn_key = format!("local-{}-{}", session.session_id, session.num_turns);
             session.active_turn_key = Some(local_turn_key.clone());
@@ -5922,9 +5970,14 @@ impl CodexAppServerState {
         };
         // Keep the turn's tier through retries. A new preference affects the
         // next turn, while host policy revocation still applies immediately.
-        let fast_mode_for_turn = || {
+        let turn_params = |thread: &str, input: Value| {
             let (allowed, epoch) = crate::commands::settings::fast_mode_policy(app.data_dir_opt().as_deref());
-            fast_mode && allowed && fast_mode_epoch == epoch
+            let mut params = build_turn_start_params(
+                thread, input, &model, &effort, &approval_policy, &sandbox_mode,
+                fast_mode && allowed && fast_mode_epoch == epoch,
+            );
+            apply_blue_mode(&mut params, blue_mode);
+            params
         };
         log_codex(
             app,
@@ -5938,15 +5991,7 @@ impl CodexAppServerState {
             app,
             &session_id,
             "turn/start",
-            build_turn_start_params(
-                &thread_id,
-                input.clone(),
-                &model,
-                &effort,
-                &approval_policy,
-                &sandbox_mode,
-                fast_mode_for_turn(),
-            ),
+            turn_params(&thread_id, input.clone()),
             TURN_START_TIMEOUT,
         ) {
             Ok(response) => response,
@@ -5999,15 +6044,7 @@ impl CodexAppServerState {
                                 app,
                                 &session_id,
                                 "turn/start",
-                                build_turn_start_params(
-                                    &thread_id,
-                                    input,
-                                    &model,
-                                    &effort,
-                                    &approval_policy,
-                                    &sandbox_mode,
-                                    fast_mode_for_turn(),
-                                ),
+                                turn_params(&thread_id, input),
                                 TURN_START_TIMEOUT,
                             ) {
                                 Ok(response) => response,
@@ -6074,15 +6111,7 @@ impl CodexAppServerState {
                                     app,
                                     &session_id,
                                     "turn/start",
-                                    build_turn_start_params(
-                                        &replacement_thread_id,
-                                        input,
-                                        &model,
-                                        &effort,
-                                        &approval_policy,
-                                        &sandbox_mode,
-                                        fast_mode_for_turn(),
-                                    ),
+                                    turn_params(&replacement_thread_id, input),
                                     TURN_START_TIMEOUT,
                                 ) {
                                     Ok(response) => response,
@@ -8494,6 +8523,37 @@ mod tests {
         assert!(!is_quiet_codex_notification("item/reasoning/summaryPartAdded"));
     }
 
+    #[test]
+    fn daybreak_blue_requires_host_opt_in_and_live_model_access() {
+        let catalog = json!({ "data": [
+            {"model":"gpt-6-sol","availableAccessPrograms":{"cyber":["standard","daybreakBlue"],"daybreakAvailability":"available"}},
+            {"model":"gpt-6.2-sol","availableAccessPrograms":{"cyber":["standard"]}},
+            {"model":"gpt-6-cyber","availableAccessPrograms":{"cyber":["daybreakRed"]}},
+            {"model":"hidden","hidden":true,"availableAccessPrograms":{"cyber":["daybreakBlue"]}},
+            {"model":"old"}
+        ]});
+        let lookup = || Ok(blue_models_from_catalog(&catalog));
+        let disabled: CodexSettingsProbe = serde_json::from_value(json!({})).unwrap();
+        let enabled: CodexSettingsProbe = serde_json::from_value(json!({"codexBlueMode":true})).unwrap();
+        assert!(!use_blue_for_turn(disabled.codex_blue_mode, "gpt-6-sol", || panic!("unexpected lookup")));
+        assert!(!use_blue_for_turn(true, "fugu", || panic!("unexpected lookup")));
+        assert_eq!(lookup().unwrap(), vec!["gpt-6-sol"]);
+        assert!(use_blue_for_turn(enabled.codex_blue_mode, "gpt-6-sol:872k", lookup));
+        assert!(!use_blue_for_turn(true, "gpt-6.2-sol", lookup));
+        assert!(!use_blue_for_turn(true, "gpt-6-sol", || Ok(vec![])));
+        assert!(!use_blue_for_turn(true, "gpt-6-sol", || Err("offline".into())));
+        let mut params = build_turn_start_params("t", json!([]), "gpt-6-sol:872k", "high", "never", "read-only", true);
+        apply_blue_mode(&mut params, true);
+        assert_eq!(params["model"], "gpt-6-sol");
+        assert_eq!(params["cyberAccessProgram"], "daybreakBlue");
+        assert_eq!(params["serviceTier"], "fast");
+        apply_blue_mode(&mut params, false);
+        assert_eq!(params["cyberAccessProgram"], "standard");
+        let mut other = json!({"model":"fugu"});
+        apply_blue_mode(&mut other, false);
+        assert!(other.get("cyberAccessProgram").is_none());
+    }
+
     fn test_codex_session() -> CodexSession {
         CodexSession {
             session_id: "session-1".to_string(),
@@ -8507,6 +8567,7 @@ mod tests {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: None,
             context_window: GPT_5_6_CONTEXT_WINDOW_FALLBACK,
             start_time: Instant::now(),
@@ -8911,7 +8972,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(values[0], "gpt-6.3-astra", "the latest Astra leads the picker");
         assert_eq!(models[0]["inputModalities"], json!(["text", "image", "audio"]));
-        for base in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
+        for base in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
             assert!(values.contains(&base), "{base} missing");
             let k272 = format!("{base}:272k");
             let k872 = format!("{base}:872k");
@@ -8924,7 +8985,9 @@ mod tests {
         assert!(values.contains(&"gpt-5.6-terra"));
         assert!(values.contains(&"gpt-5.6-luna"));
         assert!(values.contains(&"gpt-5.5"));
-        assert!(values.contains(&"gpt-5.3-codex"));
+        for removed in ["gpt-5.4", "gpt-5.3", "o3", "o4", "gpt-4.1"] {
+            assert!(!values.iter().any(|value| value.starts_with(removed)), "{removed} still listed");
+        }
         assert!(!values.iter().any(|value| value.starts_with("claude-")));
     }
 
@@ -9163,7 +9226,12 @@ mod tests {
         assert_eq!(codex_context_window_for_model("gpt-6.3-astra:872k"), 872_000);
         assert_eq!(codex_context_window_for_model("gpt-6.3-astra"), GPT_6_CONTEXT_WINDOW_FALLBACK);
         assert_eq!(codex_context_window_for_model("gpt-6.2-astra"), GPT_6_CONTEXT_WINDOW_FALLBACK);
-        assert_eq!(codex_context_window_for_model("gpt-6.1-sol:872k"), 872_000);
+        for base in ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol"] {
+            assert_eq!(codex_context_window_for_model(base), 500_000);
+            assert_eq!(codex_context_window_for_model(&format!("{base}:272k")), 272_000);
+            assert_eq!(codex_context_window_for_model(&format!("{base}:872k")), 872_000);
+            assert!(supports_codex_fast_mode(&format!("{base}:872k")));
+        }
         assert_eq!(codex_context_window_for_model("gpt-6-sol"), GPT_6_CONTEXT_WINDOW_FALLBACK);
         assert_eq!(codex_context_window_for_model("gpt-6-luna"), GPT_6_CONTEXT_WINDOW_FALLBACK);
         assert_eq!(
@@ -9541,6 +9609,7 @@ mod tests {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: None,
             context_window: codex_context_window_for_model("gpt-5.6-sol"),
             start_time: Instant::now(),
@@ -9595,6 +9664,7 @@ mod tests {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: None,
             context_window: DEFAULT_CODEX_CONTEXT_WINDOW,
             start_time: Instant::now(),
@@ -9657,6 +9727,7 @@ mod tests {
             fast_mode: false,
             fast_mode_epoch: 0,
             turn_fast_mode: false,
+            turn_blue_model: None,
             fast_mode_data_dir: None,
             context_window: DEFAULT_CODEX_CONTEXT_WINDOW,
             start_time: Instant::now(),

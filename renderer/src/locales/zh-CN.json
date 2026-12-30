@@ -102,6 +102,8 @@
     "customModelPlaceholder": "输入模型 ID",
     "defaultClaudeModel": "默认 Claude 模型",
     "defaultClaudeModelHint": "新 Claude Agent 对话使用的模型。Agent 默认表示 BAT 不覆盖 Claude 自己的默认。",
+    "codexBlueMode": "Codex 优先使用 Daybreak Blue 模式",
+    "codexBlueModeHint": "每个回合都会检查账号和模型权限。支持的模型会标注 (blue) 并自动使用 Blue 模式，其他模型使用普通模式。",
     "defaultCodexModel": "默认 Codex 模型",
     "defaultCodexModelHint": "新 Codex Agent 对话使用的模型。Agent 默认表示 BAT 使用 Codex runtime 默认。",
     "defaultEffort": "默认 Effort 等级",

@@ -497,7 +497,7 @@ fn legacy_v1_param_keys(channel: &str) -> Option<&'static [&'static str]> {
         "claude:remote-history" => Some(&["sessionId", "key", "before", "limit", "detail"]),
         "claude:fetch-subagent-messages" => Some(&["sessionId", "agentToolUseId"]),
         "claude:account-switch" | "claude:account-remove" => Some(&["accountId"]),
-        "codex:account-list" => Some(&[]),
+        "codex:account-list" | "codex:blue-models" => Some(&[]),
         "codex:account-switch" => Some(&["codexHome"]),
         "codex:auth-login-device-start" => Some(&[]),
         "codex:auth-login-device-poll" | "codex:auth-login-device-cancel" => Some(&["loginId"]),

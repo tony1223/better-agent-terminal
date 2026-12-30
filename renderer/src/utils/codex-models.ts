@@ -28,7 +28,13 @@ export const CODEX_MODELS: CodexModelInfo[] = [
   { value: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', description: 'Most capable · complex, demanding work' },
   { value: 'gpt-6.2-astra:272k', displayName: 'GPT-6.2 Astra (272K)', description: 'GPT-6.2 Astra · 272K context window' },
   { value: 'gpt-6.2-astra:872k', displayName: 'GPT-6.2 Astra (872K)', description: 'GPT-6.2 Astra · 872K context window' },
-  { value: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', description: 'Latest workhorse · coding and everyday work' },
+  { value: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', description: 'Fast · coding and everyday work' },
+  { value: 'gpt-6.2-sol:272k', displayName: 'GPT-6.2 Sol (272K)', description: 'GPT-6.2 Sol · 272K context window' },
+  { value: 'gpt-6.2-sol:872k', displayName: 'GPT-6.2 Sol (872K)', description: 'GPT-6.2 Sol · 872K context window' },
+  { value: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', description: 'Efficient · visual understanding and computer use' },
+  { value: 'gpt-6.1-terra:272k', displayName: 'GPT-6.1 Terra (272K)', description: 'GPT-6.1 Terra · 272K context window' },
+  { value: 'gpt-6.1-terra:872k', displayName: 'GPT-6.1 Terra (872K)', description: 'GPT-6.1 Terra · 872K context window' },
+  { value: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', description: 'Workhorse · coding and everyday work' },
   { value: 'gpt-6.1-sol:272k', displayName: 'GPT-6.1 Sol (272K)', description: 'GPT-6.1 Sol · 272K context window' },
   { value: 'gpt-6.1-sol:872k', displayName: 'GPT-6.1 Sol (872K)', description: 'GPT-6.1 Sol · 872K context window' },
   { value: 'gpt-6-astra', displayName: 'GPT-6 Astra', description: 'Most capable · complex, demanding work' },
@@ -43,15 +49,8 @@ export const CODEX_MODELS: CodexModelInfo[] = [
   { value: 'gpt-5.6-sol', displayName: 'GPT-5.6 Sol', description: 'Older generation · upgrade path is GPT-6 Sol' },
   { value: 'gpt-5.6-terra', displayName: 'GPT-5.6 Terra', description: 'Older generation · balanced workhorse' },
   { value: 'gpt-5.6-luna', displayName: 'GPT-5.6 Luna', description: 'Older generation · fast, repeatable work' },
-  { value: 'gpt-5.3-codex-spark', displayName: 'GPT-5.3 Codex Spark', description: 'Retired from Codex on 2026-09-14' },
   { value: 'gpt-5.5', displayName: 'GPT-5.5', description: 'Legacy · API-key authentication only' },
-  { value: 'gpt-5.4', displayName: 'GPT-5.4', description: 'Legacy · API-key authentication only' },
-  { value: 'gpt-5.4-mini', displayName: 'GPT-5.4 Mini', description: 'Legacy · API-key authentication only' },
-  { value: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex', description: 'Legacy · API-key authentication only' },
   { value: 'codex-mini-latest', displayName: 'Codex Mini', description: 'codex-mini · optimized for code' },
-  { value: 'o4-mini', displayName: 'o4-mini', description: 'OpenAI o4-mini · fast reasoning' },
-  { value: 'o3', displayName: 'o3', description: 'OpenAI o3 · reasoning model' },
-  { value: 'gpt-4.1', displayName: 'GPT-4.1', description: 'OpenAI GPT-4.1' },
 ]
 
 /* ---- Context-window presets ---- */
@@ -65,6 +64,18 @@ export function splitCodexModelSelection(selection: string): { model: string; co
   const thousands = match ? Number(match[2]) : 0
   if (match && thousands > 0) return { model: match[1], contextWindow: thousands * 1000 }
   return { model: selection, contextWindow: null }
+}
+
+/** Keep the program out of model IDs, context presets and saved selections. */
+export function codexBlueSuffix(
+  selection: string,
+  eligible: ReadonlySet<string>,
+  turn?: { isStreaming?: boolean; model?: string; turnBlueModel?: string | null } | null,
+): string {
+  const active = turn?.isStreaming && turn.model === selection
+    ? turn.turnBlueModel === selection
+    : eligible.has(splitCodexModelSelection(selection).model)
+  return active ? ' (blue)' : ''
 }
 
 export type CodexModelPickerOption = {

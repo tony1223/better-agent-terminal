@@ -12,6 +12,9 @@ const isWindows = typeof navigator !== 'undefined' && navigator.userAgent.includ
 const LEGACY_DEFAULT_MODEL = 'claude-opus-4-6'
 const LEGACY_OPUS_47_MODEL = 'claude-opus-4-7'
 const CURRENT_DEFAULT_MODEL = CLAUDE_OPUS_47_1M_PRESET
+const REMOVED_CODEX_DEFAULTS = new Set([
+  'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'o3', 'o4-mini', 'gpt-4.1',
+])
 
 function setHostDockBadge(count: number): void {
   void host.app.setDockBadge(count).catch(() => {})
@@ -43,6 +46,7 @@ const defaultSettings: AppSettings = {
   createDefaultAgentTerminal: true,
   allowBypassPermissions: true,
   allowFastMode: false,
+  codexBlueMode: false,
   autoResumeAfterRateLimit: false,
   fastModeEpoch: 0,
   defaultEffort: 'high',
@@ -308,6 +312,12 @@ class SettingsStore {
     this.save()
   }
 
+  async setCodexBlueMode(enabled: boolean): Promise<void> {
+    await host.settings.save(JSON.stringify({ ...this.settings, codexBlueMode: enabled }))
+    this.settings = { ...this.settings, codexBlueMode: enabled }
+    this.notify()
+  }
+
   setDefaultCodexModel(model: string, custom = this.settings.defaultCodexModelCustom === true): void {
     this.settings = {
       ...this.settings,
@@ -496,12 +506,18 @@ class SettingsStore {
         parsed.defaultClaudeModel = normalizeClaudeModelSelection(parsed.defaultClaudeModel)
         parsed.defaultModel = undefined
         parsed.defaultCodexModel = typeof parsed.defaultCodexModel === 'string' ? parsed.defaultCodexModel || undefined : undefined
+        // A removed picker entry should fall back to the agent default, while
+        // an explicitly typed model ID may still be valid for a custom provider.
+        if (parsed.defaultCodexModelCustom !== true && REMOVED_CODEX_DEFAULTS.has(parsed.defaultCodexModel)) {
+          parsed.defaultCodexModel = undefined
+        }
         parsed.defaultClaudeModelCustom = parsed.defaultClaudeModelCustom === true || (!!parsed.defaultClaudeModel && !isModelInList(parsed.defaultClaudeModel, CLAUDE_BUILTIN_MODELS)) || undefined
         parsed.defaultCodexModelCustom = parsed.defaultCodexModelCustom === true || (!!parsed.defaultCodexModel && !isModelInList(parsed.defaultCodexModel, CODEX_MODELS)) || undefined
         if (!parsed.defaultCodexEffort && CODEX_EFFORT_LEVELS.includes(parsed.defaultEffort)) {
           parsed.defaultCodexEffort = parsed.defaultEffort
         }
         parsed.defaultAgent = normalizeDefaultAgent(parsed.defaultAgent)
+        parsed.codexBlueMode = parsed.codexBlueMode === true
         parsed.allowFastMode = parsed.allowFastMode === true
         parsed.autoResumeAfterRateLimit = parsed.autoResumeAfterRateLimit === true
         parsed.fastModeEpoch = Number.isSafeInteger(parsed.fastModeEpoch) && parsed.fastModeEpoch >= 0 ? parsed.fastModeEpoch : 0

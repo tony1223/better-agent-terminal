@@ -39,18 +39,15 @@ async function inProcess() {
 
   const { getCodexSupportedModels, splitCodexModelSelection } = await import('../src/handlers/codex.mjs')
   const codexModels = getCodexSupportedModels()
+  const gpt6 = [
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra',
+    'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+  ]
+  const olderModels = ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'codex-mini-latest']
   assert.deepEqual(
-    codexModels.slice(0, 19).map(model => model.value),
-    [
-      'gpt-6.3-astra', 'gpt-6.3-astra:272k', 'gpt-6.3-astra:872k',
-      'gpt-6.2-astra', 'gpt-6.2-astra:272k', 'gpt-6.2-astra:872k',
-      'gpt-6.1-sol', 'gpt-6.1-sol:272k', 'gpt-6.1-sol:872k',
-      'gpt-6-astra', 'gpt-6-astra:272k', 'gpt-6-astra:872k',
-      'gpt-6-sol', 'gpt-6-sol:272k', 'gpt-6-sol:872k',
-      'gpt-6-luna', 'gpt-6-luna:272k', 'gpt-6-luna:872k',
-      'gpt-5.6-sol',
-    ],
-    'Codex sidecar model catalog should follow the Codex catalog priority with GPT-6 context-window presets',
+    codexModels.map(model => model.value),
+    [...gpt6.flatMap(id => [id, id + ':272k', id + ':872k']), ...olderModels],
+    'Codex should list GPT-6 presets in order and omit removed legacy models',
   )
   assert.deepEqual(splitCodexModelSelection('gpt-6-astra:872k'), { model: 'gpt-6-astra', contextWindow: 872_000 })
   assert.deepEqual(splitCodexModelSelection('gpt-6.3-astra:272k'), { model: 'gpt-6.3-astra', contextWindow: 272_000 })

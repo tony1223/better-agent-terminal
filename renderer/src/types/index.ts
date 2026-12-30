@@ -276,6 +276,7 @@ export interface AppSettings {
   defaultModel?: string;     // Legacy Claude 預設模型（保留用於遷移）
   defaultClaudeModel?: string;  // Claude 預設模型（空 = 使用 Agent 自己的預設）
   defaultClaudeModelCustom?: boolean;  // Claude 模型欄位是否使用自訂輸入模式
+  codexBlueMode?: boolean; // Prefer Daybreak Blue when the host account and model allow it.
   defaultCodexModel?: string;   // Codex 預設模型（空 = 使用 Agent 自己的預設）
   defaultCodexModelCustom?: boolean;   // Codex 模型欄位是否使用自訂輸入模式
   defaultEffort?: ClaudeEffortMode;  // Claude 預設 effort/mode

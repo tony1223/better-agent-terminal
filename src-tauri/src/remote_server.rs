@@ -3187,6 +3187,8 @@ fn invoke_rust_for_remote(
                 Ok(Value::Bool(ok))
             })
         }),
+        "codex:blue-models" => ctx.state::<CodexAppServerState>()
+            .blue_models(ctx).map(|models| json!(models)),
         "codex:account-list" => {
             let codex = ctx.state::<CodexAppServerState>();
             Ok(codex.account_list(&ctx))

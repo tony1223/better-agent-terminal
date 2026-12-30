@@ -149,7 +149,8 @@ Items can be reordered, colored, and toggled on/off via a drag-and-drop template
 
 Optional alternate agent backend powered by the [Codex app-server](https://developers.openai.com/codex/app-server), managed by the Rust host using the bundled `@openai/codex` runtime. Pick **Codex Agent** (or **Codex Agent (worktree)**) from the agent preset list when creating a terminal.
 
-- **GPT-5.5 / 5.4 / 5.3-codex / o4-mini / o3 / GPT-4.1** — Switch models inline; ChatGPT login or OpenAI API key
+- **GPT-6.3 Astra, GPT-6.2 Astra and Sol, GPT-6.1 Terra and Sol** — Switch models inline with a ChatGPT login or OpenAI API key. Availability depends on your account.
+- **Daybreak Blue** — Enable **Settings → Agent → Prefer Daybreak Blue in Codex** to use Blue on eligible models marked `(blue)`. BAT checks the host account's model access before each turn. Other models keep standard access.
 - **Sandbox modes** — `read-only`, `workspace-write`, or `danger-full-access`
 - **Approval policies** — `untrusted`, `on-request`, or `never` (auto)
 - **Worktree preset** — Spawn Codex in an isolated git worktree, same as the Claude worktree flow

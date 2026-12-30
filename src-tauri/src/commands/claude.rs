@@ -4261,6 +4261,28 @@ pub async fn codex_account_info(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub async fn codex_blue_models(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, SidecarState>,
+    codex: State<'_, CodexAppServerState>,
+) -> Result<Value, BridgeError> {
+    let ctx = HostContext::from_app(app);
+    if let Some(result) = remote_invoke_for_window(
+        &ctx, &state, &window, "codex:blue-models", vec![], DEFAULT_TIMEOUT,
+    ).await {
+        return result;
+    }
+    let codex = codex.inner().clone();
+    crate::async_rt::spawn_blocking(move || codex.blue_models(&ctx))
+        .await
+        .map_err(|err| BridgeError { message: format!("Codex model lookup failed: {err}") })?
+        .map(|models| json!(models))
+        .map_err(|message| BridgeError { message })
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub async fn codex_account_list(
     app: AppHandle,
     window: WebviewWindow,
