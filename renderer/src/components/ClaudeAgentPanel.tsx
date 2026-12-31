@@ -29,6 +29,7 @@ import { InterruptedTurnCard } from './InterruptedTurnCard'
 import { summarizeInterruptedTurn } from '../utils/interrupted-turn'
 import { decideTurnResync, mergeMissedHostMessages, shouldIgnoreStreamingStatus, TURN_RESYNC_MIN_INTERVAL_MS, TURN_RESYNC_MIN_QUIET_MS, TURN_RESYNC_POLL_MAX_MS, TURN_RESYNC_POLL_MS } from '../utils/turn-resync'
 import { adoptPendingPrompt, isPromptRecoveryCurrent, type PromptAdoptMode } from '../utils/pending-prompt-recovery'
+import { permissionActions, permissionIndexOf } from '../utils/permission-options'
 import { filenameForPastedImage, maybeResizeImageDataUrl, readFileAsDataUrl } from '../utils/file-data-url'
 import { extractInterruptedContinuation } from '../utils/interrupted-prompt'
 import { BoundedSeenIds, dedupeMessagesById, mergeHistoryMessages } from '../utils/message-dedupe'
@@ -4005,17 +4006,15 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
     return t('claude.yesDontAskAgain')
   }, [pendingPermission, t])
 
-  const PERMISSION_OPTION_COUNT = showDontAskAgain ? 4 : 3
+  // Option positions shift when "don't ask again" is hidden; never hard-code them.
+  const PERMISSION_OPTION_COUNT = permissionActions(showDontAskAgain).length
+  const permissionNoIndex = permissionIndexOf(showDontAskAgain, 'no')
+  const permissionCustomIndex = permissionIndexOf(showDontAskAgain, 'custom')
 
   const handlePermissionSelect = useCallback((index?: number) => {
     if (!pendingPermission) return
     const choice = index ?? permissionFocus
-    // Map index to action based on whether "don't ask again" is shown
-    // With don't-ask-again:    0=Yes, 1=Don't ask again, 2=No, 3=Custom
-    // Without don't-ask-again: 0=Yes, 1=No, 2=Custom
-    const action = showDontAskAgain
-      ? (['yes', 'dontAskAgain', 'no', 'custom'] as const)[choice]
-      : (['yes', 'no', 'custom'] as const)[choice]
+    const action = permissionActions(showDontAskAgain)[choice]
 
     if (action === 'yes') {
       host.claude.resolvePermission(sessionId, pendingPermission.toolUseId, {
@@ -4105,12 +4104,12 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
 
   const permissionCustomRef = useRef<HTMLInputElement>(null)
 
-  // Auto-focus custom text input when option 3 is selected
+  // Auto-focus custom text input when the custom option is selected
   useEffect(() => {
-    if (permissionFocus === 3 && permissionCustomRef.current) {
+    if (permissionFocus === permissionCustomIndex && permissionCustomRef.current) {
       permissionCustomRef.current.focus()
     }
-  }, [permissionFocus])
+  }, [permissionFocus, permissionCustomIndex])
 
   // Global keyboard listener. Activation is handled by the lightweight
   // controller so workspace switches do not re-render the message history.
@@ -4169,7 +4168,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         }
         if (pendingPermission) {
           e.preventDefault()
-          handlePermissionSelect(2) // Deny
+          handlePermissionSelect(permissionNoIndex) // Deny
           return
         }
         if (isStreaming || isInterrupted) {
@@ -4214,15 +4213,15 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       }
       if (pendingPermission) {
         // If typing in custom text input, only handle Enter/Escape/ArrowUp
-        if (permissionFocus === 3) {
+        if (permissionFocus === permissionCustomIndex) {
           if (e.key === 'Enter') {
             e.preventDefault()
-            handlePermissionSelect(3)
+            handlePermissionSelect(permissionCustomIndex)
             return
           }
           if (e.key === 'ArrowUp') {
             e.preventDefault()
-            setPermissionFocus(2)
+            setPermissionFocus(permissionNoIndex)
             return
           }
           return // let other keys go to the input
@@ -4249,12 +4248,12 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         }
         // Legacy shortcuts
         if (e.key === 'y' || e.key === 'Y') { e.preventDefault(); handlePermissionSelect(0); return }
-        if (e.key === 'n' || e.key === 'N') { e.preventDefault(); handlePermissionSelect(2); return }
+        if (e.key === 'n' || e.key === 'N') { e.preventDefault(); handlePermissionSelect(permissionNoIndex); return }
       }
     }
     window.addEventListener('keydown', handleGlobalKeyDown)
     return () => window.removeEventListener('keydown', handleGlobalKeyDown)
-  }, [isStreaming, handleStop, pendingPermission, permissionFocus, handlePermissionSelect, showResumeList, showModelList, taskModal, contentModal, showFilePicker, filePickerPreview, modelRows, modelFocusRow, modelFocusWindow, handleModelSelect])
+  }, [isStreaming, handleStop, pendingPermission, permissionFocus, permissionNoIndex, permissionCustomIndex, handlePermissionSelect, showResumeList, showModelList, taskModal, contentModal, showFilePicker, filePickerPreview, modelRows, modelFocusRow, modelFocusWindow, handleModelSelect])
   usePanelActiveEffect(activation, bindActiveKeyboard)
 
   const handleAskUserSubmit = useCallback(() => {
@@ -5599,17 +5598,17 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
               </div>
             )}
             <div
-              className={`claude-permission-option ${permissionFocus === (showDontAskAgain ? 2 : 1) ? 'focused' : ''}`}
-              onClick={() => handlePermissionSelect(showDontAskAgain ? 2 : 1)}
-              onMouseEnter={() => setPermissionFocus(showDontAskAgain ? 2 : 1)}
+              className={`claude-permission-option ${permissionFocus === permissionNoIndex ? 'focused' : ''}`}
+              onClick={() => handlePermissionSelect(permissionNoIndex)}
+              onMouseEnter={() => setPermissionFocus(permissionNoIndex)}
             >
-              <span className="claude-permission-option-num">{showDontAskAgain ? 3 : 2}</span>
+              <span className="claude-permission-option-num">{permissionNoIndex + 1}</span>
               <span className="claude-permission-option-label">{t('claude.no')}</span>
             </div>
             <div
-              className={`claude-permission-option custom ${permissionFocus === (showDontAskAgain ? 3 : 2) ? 'focused' : ''}`}
-              onClick={() => { setPermissionFocus(showDontAskAgain ? 3 : 2); permissionCustomRef.current?.focus() }}
-              onMouseEnter={() => setPermissionFocus(showDontAskAgain ? 3 : 2)}
+              className={`claude-permission-option custom ${permissionFocus === permissionCustomIndex ? 'focused' : ''}`}
+              onClick={() => { setPermissionFocus(permissionCustomIndex); permissionCustomRef.current?.focus() }}
+              onMouseEnter={() => setPermissionFocus(permissionCustomIndex)}
             >
               <input
                 ref={permissionCustomRef}
@@ -5618,7 +5617,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
                 placeholder={t('claude.tellClaudeInstead')}
                 value={permissionCustomText}
                 onChange={e => setPermissionCustomText(e.target.value)}
-                onFocus={() => setPermissionFocus(3)}
+                onFocus={() => setPermissionFocus(permissionCustomIndex)}
               />
             </div>
           </div>

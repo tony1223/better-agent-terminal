@@ -46,7 +46,7 @@
     "test:remote-profile-events": "tsx tests/remote-profile-event-routing.test.ts",
     "test:remote-auth-capabilities": "tsx tests/remote-auth-capabilities.test.ts",
     "test:openai-cleanup": "tsx tests/openai-direct-cleanup.test.ts",
-    "test:ask-user-question": "tsx tests/ask-user-question.test.ts && tsx tests/pending-prompt-recovery.test.ts",
+    "test:ask-user-question": "tsx tests/ask-user-question.test.ts && tsx tests/pending-prompt-recovery.test.ts && tsx tests/permission-options.test.ts",
     "test:claude-message-guards": "tsx tests/claude-message-guards.test.ts",
     "test:claude-model-groups": "tsx tests/claude-model-groups.test.ts",
     "test:attention-list": "tsx tests/attention-list.test.ts",
