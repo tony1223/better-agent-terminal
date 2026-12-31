@@ -1446,20 +1446,6 @@ fn list_claude_sessions_in_projects(cwd: &str, projects_dir: &Path) -> Vec<Sessi
     deduped
 }
 
-fn walk_jsonl_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_jsonl_files(&path, out);
-        } else if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-            out.push(path);
-        }
-    }
-}
-
 fn first_codex_input_text(value: &Value) -> Option<String> {
     let payload = value.get("payload")?;
     payload
@@ -1550,7 +1536,7 @@ fn read_codex_session_summary(path: &Path) -> Option<(String, String, String)> {
 fn list_codex_sessions_in_root(root: &Path, cwd: &str) -> Vec<SessionListEntry> {
     let target_cwd = normalize_codex_cwd_for_match(cwd);
     let mut files = Vec::new();
-    walk_jsonl_files(root, &mut files);
+    crate::codex_app_server::walk_codex_session_logs(root, &mut files);
     let mut results = Vec::new();
     for path in files {
         let Ok(metadata) = fs::metadata(&path) else {

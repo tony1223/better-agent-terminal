@@ -2304,58 +2304,75 @@ fn codex_sessions_root(app: &HostContext) -> Option<PathBuf> {
     active_codex_home(app).map(|home| home.join("sessions"))
 }
 
-fn read_session_meta_id(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+pub(crate) fn walk_codex_session_logs(root: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        let id = entry
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|value| *value == "session_meta")
-            .and_then(|_| entry.get("payload"))
-            .and_then(|payload| payload.get("id"))
-            .and_then(Value::as_str);
-        if let Some(id) = id.filter(|id| !id.is_empty()) {
-            return Some(id.to_string());
+        let path = entry.path();
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+            walk_codex_session_logs(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "jsonl")
+            && (kind.is_file() || (kind.is_symlink() && path.is_file()))
+        {
+            files.push(path);
+        }
+    }
+}
+
+fn read_session_meta_id(reader: impl BufRead) -> Option<String> {
+    // Usually the first line. Some older rollouts have a preamble.
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if entry["type"] == "session_meta" {
+            if let Some(id) = entry["payload"]["id"].as_str().filter(|id| !id.is_empty()) {
+                return Some(id.to_owned());
+            }
         }
     }
     None
 }
 
 fn find_codex_session_log(root: &Path, thread_id: &str) -> Option<PathBuf> {
-    let mut path_match = None;
-    find_codex_session_log_exact(root, thread_id, &mut path_match).or(path_match)
+    if thread_id.is_empty() {
+        return None;
+    }
+    let mut files = Vec::new();
+    walk_codex_session_logs(root, &mut files);
+    select_codex_session_log(files, thread_id, |path| {
+        read_session_meta_id(BufReader::new(fs::File::open(path).ok()?))
+    })
 }
 
-fn find_codex_session_log_exact(
-    root: &Path,
+fn select_codex_session_log(
+    files: Vec<PathBuf>,
     thread_id: &str,
-    path_match: &mut Option<PathBuf>,
+    mut read_id: impl FnMut(&Path) -> Option<String>,
 ) -> Option<PathBuf> {
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_codex_session_log_exact(&path, thread_id, path_match) {
-                return Some(found);
-            }
-            continue;
-        }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let meta_id = read_session_meta_id(&path);
-        if meta_id.as_deref() == Some(thread_id) {
-            return Some(path);
-        }
-        let path_text = path.to_string_lossy();
-        if meta_id.is_none() && path_text.contains(thread_id) && path_match.is_none() {
-            *path_match = Some(path);
+    // Standard rollout filenames contain the thread ID. Verify those first
+    // so a normal resume never opens unrelated transcripts.
+    let (named, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|path| {
+        path.file_stem()
+            .is_some_and(|stem| stem.to_string_lossy().contains(thread_id))
+    });
+    let mut fallback = None;
+    for path in named {
+        match read_id(&path) {
+            Some(id) if id == thread_id => return Some(path),
+            None if fallback.is_none() => fallback = Some(path),
+            _ => {}
         }
     }
-    None
+    // Renamed logs with a verified ID outrank a legacy filename-only match.
+    others
+        .into_iter()
+        .find(|path| read_id(path).as_deref() == Some(thread_id))
+        .or(fallback)
 }
 
 fn timestamp_or_now(value: Option<&Value>) -> u128 {
@@ -2449,12 +2466,25 @@ fn push_history_message(
     items.push(message);
 }
 
+#[cfg(test)]
 fn codex_history_items_from_content(session_id: &str, content: &str) -> Vec<Value> {
+    codex_history_items_from_reader(session_id, content.as_bytes()).unwrap()
+}
+
+fn codex_history_items_from_reader(
+    session_id: &str,
+    mut reader: impl BufRead,
+) -> std::io::Result<Vec<Value>> {
     let mut items = Vec::new();
     let mut unmatched_messages = Vec::new();
     let mut turn_id = String::new();
-    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         let Some(payload) = entry.get("payload") else {
@@ -2686,7 +2716,7 @@ fn codex_history_items_from_content(session_id: &str, content: &str) -> Vec<Valu
             _ => {}
         }
     }
-    items
+    Ok(items)
 }
 
 fn upsert_history_tool_call(items: &mut Vec<Value>, tool_call: Value) {
@@ -2910,12 +2940,32 @@ fn load_codex_history_items(app: &HostContext, session_id: &str, thread_id: &str
     let Some(root) = codex_sessions_root(app) else {
         return Vec::new();
     };
+    let started = Instant::now();
     let Some(path) = find_codex_session_log(&root, thread_id) else {
         return Vec::new();
     };
-    fs::read_to_string(path)
-        .map(|content| codex_history_items_from_content(session_id, &content))
-        .unwrap_or_default()
+    let lookup_ms = started.elapsed().as_millis();
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let started = Instant::now();
+    let items = match codex_history_items_from_reader(session_id, BufReader::new(file)) {
+        Ok(items) => items,
+        Err(err) => {
+            log_codex(app, session_id, format!("history read failed: {err}"));
+            return Vec::new();
+        }
+    };
+    log_codex(
+        app,
+        session_id,
+        format!(
+            "history loaded lookupMs={lookup_ms} parseMs={} items={}",
+            started.elapsed().as_millis(),
+            items.len()
+        ),
+    );
+    items
 }
 
 fn item_type(item: &Value) -> Option<&str> {
@@ -10227,6 +10277,64 @@ invalid json
             Some(1_778_457_602_000)
         );
         assert_eq!(parse_rfc3339_timestamp_millis("not-a-time"), None);
+    }
+
+    #[test]
+    fn codex_session_lookup_only_opens_the_named_rollout_and_stops_at_metadata() {
+        // Put the target last so a directory-order scan fails this test.
+        let mut files: Vec<_> = (0..81)
+            .map(|i| PathBuf::from(format!("rollout-other-{i}.jsonl")))
+            .collect();
+        let target = PathBuf::from("2026/12/31/rollout-2026-12-31-thread-xyz.jsonl");
+        files.push(target.clone());
+        let header = format!(
+            "preamble\n{}\r\n",
+            json!({"type":"session_meta","payload":{"id":"thread-xyz","instructions":"x".repeat(22_000)}})
+        );
+        let mut contents = header.as_bytes().to_vec();
+        contents.resize(contents.len() + 1024 * 1024, b'x');
+        let mut reader = std::io::Cursor::new(contents);
+        let mut opened = Vec::new();
+        let found = select_codex_session_log(files, "thread-xyz", |path| {
+            opened.push(path.to_owned());
+            read_session_meta_id(&mut reader)
+        });
+        assert_eq!(found.as_ref(), Some(&target));
+        assert_eq!(opened, [target]);
+        assert_eq!(reader.position(), header.len() as u64);
+    }
+
+    #[test]
+    fn codex_session_lookup_uses_a_metadata_free_filename_only_as_last_resort() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("rollout-thread-1.jsonl");
+        fs::write(&legacy, r#"{"type":"event_msg","payload":{}}"#).unwrap();
+        let find = || find_codex_session_log(dir.path(), "thread-1");
+        assert_eq!(find().as_ref(), Some(&legacy));
+        let renamed = dir.path().join("renamed.jsonl");
+        fs::write(
+            &renamed,
+            r#"{"type":"session_meta","payload":{"id":"thread-1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(find(), Some(renamed));
+        assert!(find_codex_session_log(dir.path(), "unknown").is_none());
+        assert!(find_codex_session_log(dir.path(), "").is_none());
+    }
+
+    #[test]
+    fn codex_streamed_history_handles_long_rows_and_unterminated_last_line() {
+        let message = "a".repeat(128 * 1024);
+        let input = format!(
+            "{}\r\ninvalid JSON\n{}",
+            json!({"type":"event_msg","payload":{"type":"user_message","message":message}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"done"}})
+        );
+        let reader = BufReader::with_capacity(256, input.as_bytes());
+        let items = codex_history_items_from_reader("s", reader).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["content"], message);
+        assert_eq!(items[1]["content"], "done");
     }
 
     #[test]
