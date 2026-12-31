@@ -28,6 +28,7 @@ import { buildMessageStream } from './messageSkip'
 import { InterruptedTurnCard } from './InterruptedTurnCard'
 import { summarizeInterruptedTurn } from '../utils/interrupted-turn'
 import { decideTurnResync, mergeMissedHostMessages, shouldIgnoreStreamingStatus, TURN_RESYNC_MIN_INTERVAL_MS, TURN_RESYNC_MIN_QUIET_MS, TURN_RESYNC_POLL_MAX_MS, TURN_RESYNC_POLL_MS } from '../utils/turn-resync'
+import { adoptPendingPrompt, isPromptRecoveryCurrent, type PromptAdoptMode } from '../utils/pending-prompt-recovery'
 import { filenameForPastedImage, maybeResizeImageDataUrl, readFileAsDataUrl } from '../utils/file-data-url'
 import { extractInterruptedContinuation } from '../utils/interrupted-prompt'
 import { BoundedSeenIds, dedupeMessagesById, mergeHistoryMessages } from '../utils/message-dedupe'
@@ -326,6 +327,13 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // Bumped on every host event and local turn-state change, so an in-flight
   // host resync (resyncWithHost) can tell its snapshot went stale meanwhile.
   const hostEventSeqRef = useRef(0)
+  // Bumped only by prompt events (new prompt, prompt dismissed, session reset).
+  // Recovery checks this rather than hostEventSeqRef: stream events keep
+  // arriving while a prompt is open and must not discard the recovery.
+  const promptSeqRef = useRef(0)
+  // Re-adopts prompts the host is still blocked on after one is dismissed; set
+  // once adoptHostPendingPrompts exists (see below).
+  const recoverPendingPromptsRef = useRef<() => void>(() => {})
   // When this panel last processed a turn end; see shouldIgnoreStreamingStatus.
   const lastTurnEndAtRef = useRef<number | null>(null)
   const noteAgentEvent = useCallback(() => {
@@ -1814,6 +1822,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       api.onPermissionRequest((sid: string, data: unknown) => {
         if (sid !== sessionId) return
         hostEventSeqRef.current += 1
+        promptSeqRef.current += 1
         setPendingPermission(data as PendingPermission)
         setPermissionFocus(0)
         setPermissionCustomText('')
@@ -1822,6 +1831,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       api.onAskUser((sid: string, data: unknown) => {
         if (sid !== sessionId) return
         hostEventSeqRef.current += 1
+        promptSeqRef.current += 1
         setPendingQuestion(normalizePendingAskUser(data) as PendingAskUser)
         setAskAnswers({})
         setAskOtherText({})
@@ -1829,6 +1839,10 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
 
       api.onAskUserResolved((sid: string, toolUseId: string) => {
         if (sid !== sessionId) return
+        // A resync or recovery snapshot taken before this may still list the
+        // prompt.
+        hostEventSeqRef.current += 1
+        promptSeqRef.current += 1
         // Scope the dismiss to the matching toolUseId so an idempotent
         // re-broadcast (from a second window answering an already-resolved
         // question) can't close a newer prompt that has since opened.
@@ -1837,20 +1851,25 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
           if (toolUseId && prev.toolUseId && prev.toolUseId !== toolUseId) return prev
           return null
         })
+        recoverPendingPromptsRef.current()
       }),
 
       api.onPermissionResolved((sid: string, toolUseId: string) => {
         if (sid !== sessionId) return
+        hostEventSeqRef.current += 1
+        promptSeqRef.current += 1
         setPendingPermission(prev => {
           if (!prev) return null
           if (toolUseId && prev.toolUseId && prev.toolUseId !== toolUseId) return prev
           return null
         })
+        recoverPendingPromptsRef.current()
       }),
 
       api.onSessionReset((sid: string) => {
         if (sid !== sessionId) return
         hostEventSeqRef.current += 1
+        promptSeqRef.current += 1
         resetSubagentState()
         setMessages([])
         resetArchivePage()
@@ -2054,27 +2073,50 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // detected here without racing one that just arrived, and a stale card heals
   // itself on the first click anyway (resolveAskUser re-broadcasts the dismiss
   // when it finds no matching entry).
-  const adoptHostPendingPrompts = useCallback((state: ClaudeSessionState | null | undefined) => {
+  const adoptHostPendingPrompts = useCallback((
+    state: ClaudeSessionState | null | undefined,
+    mode: PromptAdoptMode = 'replace',
+  ) => {
     if (!state) return
     const question = normalizePendingAskUser(state.pendingAskUser) as PendingAskUser
     if (state.pendingAskUser && question.toolUseId) {
       setPendingQuestion(prev => {
-        if (prev?.toolUseId === question.toolUseId) return prev
+        const next = adoptPendingPrompt(prev, question, mode)
+        if (next === prev) return prev
         setAskAnswers({})
         setAskOtherText({})
-        return question
+        return next
       })
     }
     const permission = state.pendingPermission as PendingPermission | null | undefined
     if (permission?.toolUseId) {
       setPendingPermission(prev => {
-        if (prev?.toolUseId === permission.toolUseId) return prev
+        const next = adoptPendingPrompt(prev, permission, mode)
+        if (next === prev) return prev
         setPermissionFocus(0)
         setPermissionCustomText('')
-        return permission
+        return next
       })
     }
   }, [])
+
+  // The panel shows one card of each kind, so a second prompt that arrives
+  // while the first is open replaces it. When that second prompt is then
+  // withdrawn (a PermissionRequest hook approved it) or answered, nothing would
+  // bring the first one back and the turn would wait on a card nobody can see.
+  // Ask the host what is still pending and fill only an empty slot, so a card
+  // the user is looking at is never swapped. A prompt event that arrives while
+  // the host is being asked wins over this snapshot.
+  recoverPendingPromptsRef.current = () => {
+    const asked = { sessionId, promptSeq: promptSeqRef.current }
+    void host.claude.getSessionState(asked.sessionId)
+      .then(state => {
+        const now = { sessionId: sessionIdRef.current, promptSeq: promptSeqRef.current }
+        if (!isPromptRecoveryCurrent(asked, now)) return
+        adoptHostPendingPrompts(state as unknown as ClaudeSessionState, 'fill-empty')
+      })
+      .catch(() => { /* a later resync or reconnect asks again */ })
+  }
 
   // Self-heal a turn whose end this panel never saw (GH #136): a stalled
   // WebView or a dropped claude:turn-end leaves "Thinking…" up for hours while

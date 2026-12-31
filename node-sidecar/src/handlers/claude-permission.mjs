@@ -10,6 +10,51 @@ import { sessions, saveSessionConfig } from '../lib/state.mjs'
 // Mirror of electron/claude-agent-manager.ts:793.
 export const ACCEPT_EDITS_AUTO_APPROVED_TOOLS = new Set(['Write', 'Edit', 'NotebookEdit', 'Read', 'Glob', 'Grep'])
 
+// Result handed back to the SDK for a prompt it has already withdrawn. The SDK
+// has stopped waiting by then, so the value is never acted on; it only has to
+// be a valid PermissionResult so the promise settles.
+const WITHDRAWN_RESULT = Object.freeze({
+  behavior: 'deny',
+  message: 'Permission prompt withdrawn: the request was decided elsewhere.',
+})
+
+// Registers a prompt the renderer must answer and ties it to the SDK's abort
+// signal. Claude Code runs PermissionRequest hooks alongside canUseTool and
+// takes whichever decides first; when a hook (or an interrupt) wins, the SDK
+// aborts `opts.signal` and stops waiting for us. Without listening for that,
+// the card stayed on screen asking about a tool call that had already run.
+//
+// Returns false when the signal was already aborted, so the caller does not
+// announce a prompt nobody is waiting for. The promise is settled either way.
+function registerPendingPrompt({ sessionId, pendingMap, toolUseId, entry, signal, resolvedEvent, resolve }) {
+  if (signal?.aborted) {
+    resolve(WITHDRAWN_RESULT)
+    return false
+  }
+  const answer = entry.resolve
+  let onAbort = null
+  const settled = { ...entry }
+  settled.resolve = (result) => {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+    onAbort = null
+    answer(result)
+  }
+  if (toolUseId) pendingMap.set(toolUseId, settled)
+  if (signal && typeof signal.addEventListener === 'function') {
+    onAbort = () => {
+      onAbort = null
+      // Only the entry this call registered: a renderer answer that raced the
+      // abort has already removed it, and its own resolved event went out.
+      if (toolUseId && pendingMap.get(toolUseId) !== settled) return
+      if (toolUseId) pendingMap.delete(toolUseId)
+      try { answer(WITHDRAWN_RESULT) } catch { /* the SDK has already moved on */ }
+      if (toolUseId) sendEvent(resolvedEvent, { sessionId, toolUseId })
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  return true
+}
+
 // canUseTool implementation. Returns either an immediate decision
 // (`{behavior:'allow'|'deny', ...}`) or a Promise that resolves when the
 // renderer answers the permission-request / ask-user event. The
@@ -25,8 +70,16 @@ export function buildCanUseTool(session, sessionId, toolName, input, opts) {
       // `input` is kept for resolveAskUser (the SDK needs the original
       // questions back in updatedInput); `data` is kept so getSessionState can
       // replay the prompt to a renderer that missed the one-shot event.
-      if (toolUseId) session.pendingAskUser.set(toolUseId, { resolve, input, data })
-      sendEvent('claude:ask-user', { sessionId, data })
+      const registered = registerPendingPrompt({
+        sessionId,
+        pendingMap: session.pendingAskUser,
+        toolUseId,
+        entry: { resolve, input, data },
+        signal: opts?.signal,
+        resolvedEvent: 'claude:ask-user-resolved',
+        resolve,
+      })
+      if (registered) sendEvent('claude:ask-user', { sessionId, data })
     })
   }
   // bypassPlan: auto-approve everything except ExitPlanMode (which
@@ -34,8 +87,16 @@ export function buildCanUseTool(session, sessionId, toolName, input, opts) {
   if (session.permissionMode === 'bypassPlan') {
     if (toolName === 'ExitPlanMode') {
       return new Promise((resolve) => {
-        if (toolUseId) {
-          session.pendingPermissions.set(toolUseId, {
+        const data = {
+          toolUseId, toolName, input,
+          suggestions: opts?.suggestions,
+          decisionReason: 'Exit plan mode and switch to bypass execution?',
+        }
+        const registered = registerPendingPrompt({
+          sessionId,
+          pendingMap: session.pendingPermissions,
+          toolUseId,
+          entry: {
             resolve: (result) => {
               if (result?.behavior === 'allow') {
                 session.permissionMode = 'bypassPermissions'
@@ -46,16 +107,14 @@ export function buildCanUseTool(session, sessionId, toolName, input, opts) {
               }
               resolve(result)
             },
-          })
-        }
-        sendEvent('claude:permission-request', {
-          sessionId,
-          data: {
-            toolUseId, toolName, input,
-            suggestions: opts?.suggestions,
-            decisionReason: 'Exit plan mode and switch to bypass execution?',
+            // Replayed by getSessionState, like the general prompt below.
+            data,
           },
+          signal: opts?.signal,
+          resolvedEvent: 'claude:permission-resolved',
+          resolve,
         })
+        if (registered) sendEvent('claude:permission-request', { sessionId, data })
       })
     }
     return { behavior: 'allow', updatedInput: input || {} }
@@ -111,8 +170,16 @@ export function buildCanUseTool(session, sessionId, toolName, input, opts) {
     // remote client mid-reconnect) would otherwise have no way to ever learn
     // this prompt exists — the turn hangs on a promise nobody can answer.
     // getSessionState replays it from here.
-    if (toolUseId) session.pendingPermissions.set(toolUseId, { resolve: wrappedResolve, data })
-    sendEvent('claude:permission-request', { sessionId, data })
+    const registered = registerPendingPrompt({
+      sessionId,
+      pendingMap: session.pendingPermissions,
+      toolUseId,
+      entry: { resolve: wrappedResolve, data },
+      signal: opts?.signal,
+      resolvedEvent: 'claude:permission-resolved',
+      resolve,
+    })
+    if (registered) sendEvent('claude:permission-request', { sessionId, data })
   })
 }
 
