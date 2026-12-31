@@ -1,6 +1,8 @@
 use bat_host_support::subprocess::hide_console_window;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -68,6 +70,86 @@ pub fn run_git(cwd: &str, args: &[&str], timeout: Duration) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// The agent status line asks every five seconds. Read the small, per-worktree
+// HEAD directly so polling doesn't launch git (and conhost on Windows).
+pub fn current_branch(cwd: &str) -> Option<String> {
+    let via_git = || {
+        let output = run_git(
+            cwd,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            Duration::from_secs(3),
+        )?;
+        let name = output.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    if std::env::var_os("GIT_DIR").is_some() {
+        return via_git();
+    }
+    let git_dir = find_git_dir(Path::new(cwd))?;
+    let head_path = git_dir.join("HEAD");
+    if head_path.is_symlink() {
+        return via_git();
+    }
+    let head = read_git_line(&head_path)?;
+    if matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("HEAD".to_owned());
+    }
+    let target = head
+        .strip_prefix("ref:")?
+        .trim_start()
+        .strip_prefix("refs/")?;
+    if target.contains(' ') || target.is_empty() {
+        return None;
+    }
+    match target.strip_prefix("heads/") {
+        // Git's reftable backend writes a placeholder HEAD. Let Git resolve
+        // that and unusual symbolic refs outside the local branch namespace.
+        Some(".invalid") | None => via_git(),
+        Some("") => None,
+        Some(branch) => Some(branch.to_owned()),
+    }
+}
+
+fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
+    let cwd = cwd.canonicalize().ok()?;
+    if !cwd.is_dir() {
+        return None;
+    }
+    for dir in cwd.ancestors() {
+        let marker = dir.join(".git");
+        if marker.is_dir() {
+            return Some(marker);
+        }
+        if marker.is_file() {
+            // Worktrees and submodules resolve a relative gitdir from the
+            // directory containing the marker, even for a nested cwd.
+            let line = read_git_line(&marker)?;
+            let target = line.strip_prefix("gitdir: ")?;
+            return (!target.is_empty()).then(|| dir.join(target));
+        }
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() {
+            return Some(dir.to_owned());
+        }
+    }
+    None
+}
+
+fn read_git_line(path: &Path) -> Option<String> {
+    // A malformed checkout can contain a very large file or a named pipe.
+    const LIMIT: u64 = 16 * 1024;
+    if !path.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    let line = text.trim_end_matches(['\r', '\n']);
+    (text.len() <= LIMIT as usize && !line.chars().any(char::is_control)).then(|| line.to_owned())
 }
 
 // `git remote get-url origin` returns the remote URL; we only
@@ -218,6 +300,65 @@ pub fn clamp_log_count(count: Option<i64>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_polling_reads_head_changes_and_linked_worktrees() {
+        let root = std::env::temp_dir().join(format!(
+            "bat-branch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        let nested = repo.join("src").join("app");
+        let git = repo.join(".git");
+        let head = git.join("HEAD");
+        let read = |path: &Path| current_branch(path.to_str().unwrap());
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(read(&nested), None);
+        assert_eq!(read(&root.join("missing")), None);
+
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read(&nested).as_deref(), Some("main"));
+        assert_eq!(read(&git).as_deref(), Some("main")); // bare layout
+        fs::write(&head, "ref: refs/heads/feature/切換\r\n").unwrap();
+        assert_eq!(read(&nested).as_deref(), Some("feature/切換"));
+        for len in [40, 64] {
+            fs::write(&head, "a".repeat(len)).unwrap();
+            assert_eq!(read(&repo).as_deref(), Some("HEAD"));
+        }
+
+        let linked = git.join("worktrees").join("with space");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join("HEAD"), "ref: refs/heads/bat/topic\n").unwrap();
+        let marker = repo.join("src").join(".git");
+        fs::write(&marker, "gitdir: ../.git/worktrees/with space\n").unwrap();
+        assert_eq!(read(&nested).as_deref(), Some("bat/topic"));
+        fs::write(&marker, format!("gitdir: {}\r\n", linked.display())).unwrap();
+        assert_eq!(read(&nested).as_deref(), Some("bat/topic"));
+
+        // Never report the outer repository for a broken nested checkout.
+        fs::write(&marker, "gitdir: missing\n").unwrap();
+        assert_eq!(read(&nested), None);
+        fs::write(&marker, "invalid").unwrap();
+        assert_eq!(read(&nested), None);
+        for invalid in [
+            "",
+            "ref: refs/heads/",
+            "ref: refs/heads/test\nmore",
+            "deadbeef",
+        ] {
+            fs::write(&head, invalid).unwrap();
+            assert_eq!(read(&repo), None);
+        }
+        fs::write(&head, format!("ref: refs/heads/{}", "a".repeat(17_000))).unwrap();
+        assert_eq!(read(&repo), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parse_github_ssh_url() {

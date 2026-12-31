@@ -1,7 +1,7 @@
 // git:* — read-only git operations the renderer surfaces in
 // GitPanel / GitHubPanel / agent panels.
 //
-// bat-git runs the user's system `git` binary and parses its output. This
+// bat-git reads branch metadata and runs Git for other operations. This
 // module supplies async command wrappers and remote-profile routing, keeping
 // the shared Git core independent of Tauri and agent session code.
 //
@@ -131,18 +131,10 @@ pub async fn git_get_branch(app: AppHandle, window: WebviewWindow, cwd: String) 
 }
 
 pub(crate) async fn git_get_branch_native(cwd: String) -> Option<String> {
-    let raw = run_git_blocking(
-        cwd,
-        vec!["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()],
-        Duration::from_secs(3),
-    )
-    .await?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    crate::async_rt::spawn_blocking(move || bat_git::git::current_branch(&cwd))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(feature = "desktop")]
