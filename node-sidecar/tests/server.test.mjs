@@ -2175,6 +2175,27 @@ async function inProcess() {
     assert.equal(mod.sessions.get('resume-cap2').autoCompactWindow, 250000,
       'explicit resume option must win over the preset suffix')
 
+    // A `:1m` preset must pin the compact window to the full 1M: Claude Code
+    // otherwise falls back to its own "auto" window, which compacts far earlier.
+    await dispatch({ jsonrpc: '2.0', id: 29516, method: 'claude.resumeSession',
+      params: { sessionId: 'resume-1m', sdkSessionId: 'sdk-historic-xyz',
+        options: { cwd: resumeCwd, model: 'claude-opus-5-6:1m' } } })
+    await dispatch({ jsonrpc: '2.0', id: 29517, method: 'claude.sendMessage',
+      params: { sessionId: 'resume-1m', prompt: 'continue uncapped' } })
+    const fullOpts = resumeQueryCaptured[resumeQueryCaptured.length - 1].options
+    assert.equal(fullOpts.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, '1000000',
+      'a :1m preset must spawn the CLI with the full window, not the CLI auto default')
+    assert.equal(fullOpts.model, 'claude-opus-5-6[1m]')
+    // A plain model id carries no window choice, so the CLI default stands.
+    await dispatch({ jsonrpc: '2.0', id: 29518, method: 'claude.resumeSession',
+      params: { sessionId: 'resume-plain', sdkSessionId: 'sdk-historic-xyz',
+        options: { cwd: resumeCwd, model: 'claude-opus-5-6' } } })
+    await dispatch({ jsonrpc: '2.0', id: 29519, method: 'claude.sendMessage',
+      params: { sessionId: 'resume-plain', prompt: 'continue plain' } })
+    const plainOpts = resumeQueryCaptured[resumeQueryCaptured.length - 1].options
+    assert.equal(plainOpts.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined,
+      'a plain model id must not pin a compact window')
+
     // GH #124: resume must come back in the mode the session was actually in.
     // permissionMode used to be overwritten with bypassPermissions on every
     // resume, so a session deliberately parked in `plan` silently came back
@@ -3543,6 +3564,12 @@ async function inProcess() {
   // expectedContextWindowForModel: hits map; falls back to base id by
   // stripping [1m]; returns null for unknown.
   assert.equal(expectedContextWindowForModel('claude-opus-5[1m]'), 1000000)
+  assert.equal(expectedContextWindowForModel('claude-opus-5-6[1m]'), 1000000)
+  for (const [preset, budget] of [['auto-compact-200k', 200000], ['auto-compact-300k', 300000], ['1m', 1000000]]) {
+    const selection = `claude-opus-5-6:${preset}`
+    assert.equal(expectedContextWindowForModel(selection), budget)
+    assert.equal(mod.sdkModelForClaudeSelection(selection), 'claude-opus-5-6[1m]')
+  }
   assert.equal(expectedContextWindowForModel('claude-fable-5-2[1m]'), 1000000)
   for (const [preset, budget] of [['auto-compact-200k', 200000], ['auto-compact-300k', 300000], ['1m', 1000000]]) {
     const selection = `claude-fable-5-2:${preset}`

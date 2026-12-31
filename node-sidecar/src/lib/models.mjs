@@ -8,6 +8,7 @@
 // description (preset-less models only; preset rows derive their own).
 // Ordered newest-first — the picker renders the rows in this order.
 export const CLAUDE_MODEL_TABLE = [
+  { id: 'claude-opus-5-6', label: 'Opus 5.6', contextWindow: 1_000_000, windows: [200_000, 300_000, null] },
   { id: 'claude-fable-5-2', label: 'Fable 5.2', contextWindow: 1_000_000, windows: [200_000, 300_000, null] },
   { id: 'claude-opus-5-5', label: 'Opus 5.5', contextWindow: 1_000_000, windows: [200_000, 300_000, null] },
   { id: 'claude-fable-5-1', label: 'Fable 5.1', contextWindow: 1_000_000, windows: [200_000, 300_000, null] },
@@ -154,4 +155,14 @@ export function autoCompactWindowForClaudeSelection(model) {
   const ac = AUTO_COMPACT_SUFFIX.exec(model)
   if (ac) return Number(ac[2]) * 1000
   return CONTEXT_ONLY_SUFFIX.test(model) ? null : undefined
+}
+
+// The full window a context-only preset (`<base>:<N>m`) runs on, in tokens;
+// null for every other selection. Newer Claude Code versions put sessions on
+// an "auto" compact window that fires well below 1M, so "no early
+// auto-compact" now has to be passed explicitly instead of by omission.
+export function contextOnlyWindowForClaudeSelection(model) {
+  if (typeof model !== 'string') return null
+  const contextOnly = CONTEXT_ONLY_SUFFIX.exec(model)
+  return contextOnly ? Number(contextOnly[2]) * 1_000_000 : null
 }
