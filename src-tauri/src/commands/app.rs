@@ -308,8 +308,12 @@ fn build_window_now(app: &AppHandle, window_id: &str) -> Result<(), String> {
     let nav_app = app.clone();
     let nav_label = window_id.to_string();
     let load_label = window_id.to_string();
-    let mut builder = WebviewWindowBuilder::new(app, window_id, url)
+    // Built hidden at the default size; place_and_show_window positions it
+    // before the first paint so it never flashes at the wrong spot.
+    let builder = WebviewWindowBuilder::new(app, window_id, url)
         .title("Better Agent Terminal")
+        .visible(false)
+        .inner_size(1280.0, 800.0)
         .min_inner_size(800.0, 600.0)
         .on_navigation(move |url| {
             log_tauri(
@@ -328,11 +332,6 @@ fn build_window_now(app: &AppHandle, window_id: &str) -> Result<(), String> {
                 ),
             );
         });
-    if let Some((x, y, width, height)) = window_registry::window_bounds(app, window_id) {
-        builder = builder.inner_size(width, height).position(x, y);
-    } else {
-        builder = builder.inner_size(1280.0, 800.0);
-    }
     let window = builder.build().map_err(|err| {
         let error = err.to_string();
         log_tauri(
@@ -345,8 +344,214 @@ fn build_window_now(app: &AppHandle, window_id: &str) -> Result<(), String> {
         &HostContext::from_app(app.clone()),
         &format!("[window] created label={window_id}"),
     );
+    // Place before listening so the startup move is not saved as a user move.
+    place_and_show_window(&window);
     attach_window_lifecycle(&window);
     Ok(())
+}
+
+// Frame place_and_show_window asked each window for (the computed target,
+// not a measurement: on macOS set_position/set_size apply asynchronously).
+// A settled frame still matching it is our own placement, not the user's.
+#[cfg(feature = "desktop")]
+static PROGRAMMATIC_BOUNDS: OnceLock<Mutex<HashMap<String, window_registry::WindowBounds>>> =
+    OnceLock::new();
+
+#[cfg(feature = "desktop")]
+fn programmatic_bounds() -> &'static Mutex<HashMap<String, window_registry::WindowBounds>> {
+    PROGRAMMATIC_BOUNDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(feature = "desktop")]
+fn is_programmatic_placement(window_id: &str, observed: &window_registry::WindowBounds) -> bool {
+    let mut placed = programmatic_bounds().lock().unwrap();
+    if placed
+        .get(window_id)
+        .is_some_and(|expected| window_registry::matches_placement(expected, observed))
+    {
+        return true;
+    }
+    placed.remove(window_id);
+    false
+}
+
+// Move/resize events are saved only once they have settled. On Windows the
+// Moved event of a maximize arrives before the maximized state is updated,
+// so saving it immediately would store the maximized frame as the size to
+// restore.
+#[cfg(feature = "desktop")]
+const BOUNDS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[cfg(feature = "desktop")]
+static BOUNDS_SETTLE: OnceLock<Mutex<window_registry::BoundsSettleTracker>> = OnceLock::new();
+
+#[cfg(feature = "desktop")]
+fn bounds_settle() -> &'static Mutex<window_registry::BoundsSettleTracker> {
+    BOUNDS_SETTLE.get_or_init(|| Mutex::new(window_registry::BoundsSettleTracker::default()))
+}
+
+/// Save the window's frame once no move/resize has arrived for
+/// BOUNDS_SETTLE_DELAY. One waiter thread per window at most; it gives up when
+/// the window is destroyed meanwhile. Window getters are safe off the main
+/// thread: tauri-runtime-wry forwards them to the event loop and waits.
+#[cfg(feature = "desktop")]
+fn schedule_bounds_save(app: &AppHandle, window_id: &str) {
+    let Some(mut seen) = bounds_settle().lock().unwrap().note_event(window_id) else {
+        return;
+    };
+    let app = app.clone();
+    let window_id = window_id.to_string();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(BOUNDS_SETTLE_DELAY);
+        let check = bounds_settle().lock().unwrap().check(&window_id, seen);
+        match check {
+            window_registry::SettleCheck::WaitAgain(latest) => seen = latest,
+            window_registry::SettleCheck::Abandon => return,
+            window_registry::SettleCheck::Save => {
+                let Some(window) = app.get_webview_window(&window_id) else {
+                    return;
+                };
+                if let Some(observed) = observed_window_bounds(&window) {
+                    if !is_programmatic_placement(&window_id, &observed) {
+                        window_registry::update_window_bounds(&app, &window_id, observed);
+                    }
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// Outer frame in physical pixels; `None` while minimized (Windows parks
+/// minimized windows at -32000, which must never be saved).
+#[cfg(feature = "desktop")]
+fn observed_window_bounds(window: &WebviewWindow) -> Option<window_registry::WindowBounds> {
+    if window.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let position = window.outer_position().ok()?;
+    let size = window.outer_size().ok()?;
+    Some(window_registry::WindowBounds {
+        x: position.x as f64,
+        y: position.y as f64,
+        width: size.width as f64,
+        height: size.height as f64,
+        maximized: window.is_maximized().unwrap_or(false),
+    })
+}
+
+#[cfg(feature = "desktop")]
+fn place_window(
+    window: &WebviewWindow,
+    saved: Option<&window_registry::WindowBounds>,
+) -> Result<window_registry::WindowPlacement, String> {
+    let monitors = window.available_monitors().map_err(|err| err.to_string())?;
+    let primary = window.primary_monitor().map_err(|err| err.to_string())?;
+    let work_areas = monitors
+        .iter()
+        .map(|monitor| {
+            let area = monitor.work_area();
+            window_registry::MonitorWorkArea {
+                rect: window_registry::PhysicalRect {
+                    x: area.position.x,
+                    y: area.position.y,
+                    width: area.size.width,
+                    height: area.size.height,
+                },
+                scale_factor: monitor.scale_factor(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let primary_index = primary.as_ref().and_then(|primary| {
+        monitors.iter().position(|monitor| {
+            monitor.name() == primary.name() && monitor.position() == primary.position()
+        })
+    });
+    let placement = window_registry::compute_window_placement(
+        saved,
+        &work_areas,
+        primary_index,
+        window_registry::MIN_WINDOW_SIZE,
+        window_registry::DEFAULT_WINDOW_SIZE,
+    )
+    .ok_or_else(|| "no monitors available".to_string())?;
+    let rect = placement.rect;
+    if cfg!(target_os = "macos") {
+        // macOS moves asynchronously and converts physical values with the
+        // scale of the screen the window is on now, so request points
+        // computed from the target monitor's scale instead.
+        let outer = window.outer_size().map_err(|err| err.to_string())?;
+        let inner = window.inner_size().map_err(|err| err.to_string())?;
+        let current_scale = window.scale_factor().map_err(|err| err.to_string())?;
+        let (x, y, width, height) = window_registry::placement_in_points(
+            &placement,
+            (
+                outer.width.saturating_sub(inner.width),
+                outer.height.saturating_sub(inner.height),
+            ),
+            current_scale,
+        );
+        window
+            .set_position(tauri::LogicalPosition::new(x, y))
+            .map_err(|err| err.to_string())?;
+        window
+            .set_size(tauri::LogicalSize::new(width, height))
+            .map_err(|err| err.to_string())?;
+    } else {
+        // Move first so the window adopts the target monitor's scale, then
+        // size it. set_size sets the client area, so subtract the frame
+        // measured on that monitor to make the outer frame match.
+        window
+            .set_position(tauri::PhysicalPosition::new(rect.x, rect.y))
+            .map_err(|err| err.to_string())?;
+        let outer = window.outer_size().map_err(|err| err.to_string())?;
+        let inner = window.inner_size().map_err(|err| err.to_string())?;
+        let frame_width = outer.width.saturating_sub(inner.width);
+        let frame_height = outer.height.saturating_sub(inner.height);
+        window
+            .set_size(tauri::PhysicalSize::new(
+                rect.width.saturating_sub(frame_width).max(1),
+                rect.height.saturating_sub(frame_height).max(1),
+            ))
+            .map_err(|err| err.to_string())?;
+    }
+    if placement.maximized {
+        window.maximize().map_err(|err| err.to_string())?;
+    }
+    Ok(placement)
+}
+
+/// Position a hidden window from its saved bounds, or centre it on the
+/// primary work area, then show it. The window is shown even when placement
+/// fails so it can never stay invisible.
+#[cfg(feature = "desktop")]
+pub(crate) fn place_and_show_window(window: &WebviewWindow) {
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    let saved = window_registry::window_bounds(&app, &label);
+    let expected = match place_window(window, saved.as_ref()) {
+        Ok(placement) => Some(placement.frame()),
+        Err(error) => {
+            log_tauri(
+                &HostContext::from_app(app.clone()),
+                &format!("[window] place-failed label={label} error={error}"),
+            );
+            // Nothing was requested, so the current frame is what will settle.
+            observed_window_bounds(window)
+        }
+    };
+    if let Err(error) = window.show() {
+        log_tauri(
+            &HostContext::from_app(app.clone()),
+            &format!("[window] show-failed label={label} error={error}"),
+        );
+    }
+    if let Some(expected) = expected {
+        programmatic_bounds()
+            .lock()
+            .unwrap()
+            .insert(label, expected);
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -471,23 +676,14 @@ pub fn attach_window_lifecycle(window: &WebviewWindow) {
         } else if matches!(event, WindowEvent::Focused(true)) {
             window_registry::mark_window_active(&app, &window_id);
         } else if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-            if let Some(window) = app.get_webview_window(&window_id) {
-                if let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) {
-                    window_registry::update_window_bounds(
-                        &app,
-                        &window_id,
-                        position.x as f64,
-                        position.y as f64,
-                        size.width as f64,
-                        size.height as f64,
-                    );
-                }
-            }
+            schedule_bounds_save(&app, &window_id);
         } else if matches!(event, WindowEvent::Destroyed) {
             log_tauri(
                 &HostContext::from_app(app.clone()),
                 &format!("[window] destroyed label={window_id}"),
             );
+            bounds_settle().lock().unwrap().forget(&window_id);
+            programmatic_bounds().lock().unwrap().remove(&window_id);
             // Release this window's remote connection binding. The shared socket
             // is torn down only if this window was its last referrer, so sibling
             // windows on the same host keep their connection.
