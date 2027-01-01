@@ -17,6 +17,15 @@ const freeze = (agent) => Object.freeze({
 export const AGENTS = Object.freeze([
   // Some CLIs expose ACP as a nested command. Keep each argument separate
   // so no shell or renderer-supplied command string is needed.
+  freeze({
+    id: 'grok',
+    name: 'Grok',
+    command: 'grok',
+    args: ['agent', 'stdio'],
+    signIn: 'grok login',
+    presets: ['grok-agent', 'grok-agent-worktree'],
+    homeDirs: ['.grok/bin', '.local/bin'],
+  }),
 ])
 
 // Test peers exercise interleaved sessions without depending on the installed providers.
