@@ -1,0 +1,97 @@
+.acp-agent-panel .claude-tool-row {
+  cursor: default;
+}
+
+.acp-agent-panel .claude-tool-row-content pre {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.acp-agent-note {
+  margin-left: 8px;
+  font-size: calc(var(--claude-font-size, 13px) - 2px);
+  color: var(--text-secondary);
+}
+
+.acp-agent-notice {
+  font-size: calc(var(--claude-font-size, 13px) - 1px);
+  color: var(--warning-color, #e0a030);
+  padding: 2px 12px 4px;
+}
+
+.acp-agent-notice-bar {
+  margin: 0 12px 4px;
+  padding: 4px 0;
+}
+
+.acp-agent-detail {
+  font-family: 'Cascadia Code', 'SF Mono', Consolas, monospace;
+  font-size: calc(var(--claude-font-size, 13px) - 1px);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+/* A command to run in a terminal is shown whole. */
+.acp-agent-panel .claude-permission-card .claude-permission-command {
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.acp-agent-earlier {
+  margin: 0 0 6px var(--claude-timeline-gutter, 32px);
+  font-size: calc(var(--claude-font-size, 13px) - 1px);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.acp-agent-earlier:hover {
+  color: var(--text-primary);
+}
+
+.acp-agent-diff {
+  margin: 4px 0;
+}
+
+.acp-agent-diff-path {
+  font-family: 'Cascadia Code', 'SF Mono', Consolas, monospace;
+  font-size: calc(var(--claude-font-size, 13px) - 2px);
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.acp-agent-card:focus {
+  outline: none;
+}
+
+.acp-agent-panel button.claude-permission-option:not(:hover),
+.acp-agent-panel button.claude-resume-item:not(:hover, .active) {
+  background: transparent;
+}
+
+.acp-agent-panel button.claude-resume-item {
+  width: 100%;
+  text-align: left;
+}
+
+.acp-agent-panel .claude-resume-item-title {
+  display: block;
+}
+
+.acp-agent-panel button.claude-statusline-clickable {
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.acp-agent-panel button.claude-statusline-clickable,
+.acp-agent-panel button.acp-agent-earlier {
+  background: none;
+  border: none;
+  font-family: inherit;
+}

@@ -1,0 +1,70 @@
+{
+  "panel": {
+    "opening": "正在啟動 {{name}}",
+    "empty": "傳送訊息開始對話。",
+    "notLoaded": "先前的對話無法載入，{{name}} 已開始新的對話。",
+    "waitingStart": "正在啟動 {{name}}",
+    "waitingReply": "等待 {{name}} 回應",
+    "placeholder": "傳訊息給 {{name}}…（Enter 送出，Shift+Enter 換行，/ 列出指令）",
+    "placeholderRunning": "{{name}} 正在工作。現在送出的訊息會排在下一輪。按 Esc 可停止這一輪。",
+    "placeholderClosed": "{{name}} 沒有在執行。",
+    "send": "送出",
+    "stop": "停止這一輪",
+    "showEarlier": "顯示更早的 {{count}} 列",
+    "thinking": "思考中",
+    "in": "輸入",
+    "out": "輸出",
+    "at": "位置",
+    "newFile": "新檔案",
+    "diffInPart": "這項變更只顯示了一部分。",
+    "sending": "傳送中",
+    "notSent": "未送出"
+  },
+  "failure": {
+    "title": "{{name}} 沒有在執行",
+    "titleUnknown": "這裡無法使用這個 Agent",
+    "not_offered": "只有本機設定檔能使用這個 Agent。",
+    "agent_not_found": "BAT 找不到 {{name}}。請安裝 CLI，並確認其所在目錄已加入 PATH。",
+    "sign_in_required": "請在終端機執行以下指令登入 {{name}}，然後再試一次。",
+    "folder_not_found": "找不到這個工作階段的資料夾。",
+    "model_not_offered": "{{name}} 未提供選取的模型。",
+    "worktree_failed": "無法準備 Git 工作樹，工作階段尚未啟動。",
+    "start_failed": "無法啟動 {{name}}。",
+    "agent_failed": "{{name}} 因錯誤而停止。",
+    "retry": "再試一次",
+    "useOwnModel": "改用 Agent 自己的模型",
+    "already_open": "這段對話已經在其他終端機開啟。"
+  },
+  "permission": {
+    "title": "{{name}} 需要你的授權",
+    "refuse": "拒絕並結束這一輪",
+    "hint": "請選擇一個選項，或按 Esc 停止這一輪。",
+    "waiting": "還有 {{count}} 個在等待",
+    "failed": "無法送出授權回覆。{{error}}",
+    "expired": "此要求已失效。"
+  },
+  "controls": {
+    "failed": "{{name}} 無法套用這項變更。{{error}}"
+  },
+  "conversations": {
+    "open": "對話",
+    "openTitle": "{{name}} 在這個資料夾裡先前的對話",
+    "title": "這個資料夾裡先前的對話",
+    "loading": "正在載入對話…",
+    "empty": "這個資料夾還沒有先前的對話。",
+    "failed": "無法載入對話。{{error}}",
+    "new": "開始新的對話",
+    "current": "目前對話",
+    "close": "關閉",
+    "untitled": "（沒有標題）"
+  },
+  "status": {
+    "context": "上下文 {{used}} / {{size}}",
+    "tokens": "輸入 {{input}} · 輸出 {{output}}"
+  },
+  "images": {
+    "remove": "移除圖片",
+    "notTaken": "{{name}} 不接受圖片。",
+    "failed": "無法讀取這張圖片。"
+  }
+}

@@ -3,6 +3,8 @@
  * 定義支援的 AI Agent CLI 工具及其屬性
  */
 
+import { ACP_AGENT_PRESETS, isAcpAgentPreset } from '../acp/agent-presets'
+
 export interface AgentPreset {
   id: string;
   name: string;
@@ -15,7 +17,7 @@ export interface AgentPreset {
   needsGitRepo?: boolean; // 需要 git repo（worktree 類）
 }
 
-export type AgentPresetId = 'claude-code' | 'claude-channel' | 'claude-cli-agent' | 'claude-code-v2' | 'claude-code-worktree' | 'claude-cli' | 'claude-cli-worktree' | 'codex-agent' | 'codex-agent-worktree' | 'codex-fugu' | 'codex-cli' | 'none';
+export type AgentPresetId = 'claude-code' | 'claude-channel' | 'claude-cli-agent' | 'claude-code-v2' | 'claude-code-worktree' | 'claude-cli' | 'claude-cli-worktree' | 'codex-agent' | 'codex-agent-worktree' | 'codex-fugu' | 'codex-cli' | 'agy-agent' | 'agy-agent-worktree' | 'grok-agent' | 'grok-agent-worktree' | 'none';
 
 export const AGENT_PRESETS: AgentPreset[] = [
   {
@@ -108,6 +110,7 @@ export const AGENT_PRESETS: AgentPreset[] = [
     color: '#10a37f',
     backend: 'pty',
   },
+  ...ACP_AGENT_PRESETS,
   {
     id: 'none',
     name: 'Terminal',
@@ -125,10 +128,13 @@ export function getDefaultAgentPreset(): AgentPreset {
 }
 
 /** Get presets visible in UI, filtering debug-only presets unless BAT_DEBUG is set */
-export function getVisiblePresets(isDebugOverride?: boolean): AgentPreset[] {
+export function getVisiblePresets(isDebugOverride?: boolean, supported?: string[] | null): AgentPreset[] {
   const isDebug = typeof isDebugOverride === 'boolean'
     ? isDebugOverride
     : typeof window !== 'undefined'
       && (window as unknown as { batAppAPI?: { debug?: { isDebugMode?: boolean } } }).batAppAPI?.debug?.isDebugMode === true
-  return AGENT_PRESETS.filter(p => p.id !== 'claude-code-v2' && (!p.debug || isDebug))
+  // Without a positive discovery result, keep optional ACP programs out of
+  // both terminal pickers and the global default-agent setting.
+  return AGENT_PRESETS.filter(p => p.id !== 'claude-code-v2' && (!p.debug || isDebug)
+    && (supported ? supported.includes(p.id) : !isAcpAgentPreset(p.id)))
 }

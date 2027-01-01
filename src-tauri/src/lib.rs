@@ -487,6 +487,7 @@ fn app_builder(headless: bool) -> tauri::Builder<tauri::Wry> {
             worktree_cmd::worktree_rehydrate,
             agent_cmd::agent_get_supported_session_types,
             agent_cmd::agent_list_presets,
+            agent_cmd::acp_agents,
             claude_usage::agent_usage_snapshot,
             claude_usage::agent_usage_peek,
             agent_cmd::agent_latency_samples,

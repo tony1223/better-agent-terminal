@@ -5,6 +5,7 @@ import { join, relative } from 'node:path'
 const ROOTS = [
   'renderer/src/App.tsx',
   'renderer/src/components',
+  'renderer/src/acp',
   'renderer/src/stores',
 ]
 

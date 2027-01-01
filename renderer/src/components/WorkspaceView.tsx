@@ -12,6 +12,8 @@ import { ResizeHandle } from './ResizeHandle'
 import { FolderPicker } from './FolderPicker'
 import { NewTerminalQuickPick, type QuickPickChoice } from './NewTerminalQuickPick'
 import { AgentPresetId, getAgentPreset, getVisiblePresets } from '../types/agent-presets'
+import { isAcpAgentPreset } from '../acp/agent-presets'
+import { restartAcpAgentTerminal, stopAcpAgentTerminal, withOfferedAgentPresets } from '../acp/agents'
 import { isProcfileName } from '../utils/procfile-parser'
 import { getHostUsageSnapshot, subscribeHostUsage, type HostUsageSnapshot } from '../utils/claude-usage-cache'
 import {
@@ -183,6 +185,7 @@ function isPtyAlreadyExistsError(error: unknown): boolean {
 }
 
 async function createWorkspacePty(options: CreatePtyOptions, context: string): Promise<boolean> {
+  if (isAcpAgentPreset(options.agentPreset)) return false
   try {
     await host.pty.create(options)
     workspaceStore.setTerminalRuntimeError(options.id, undefined)
@@ -388,6 +391,7 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
     let cancelled = false
     const listSupportedSessionTypes = host.agent.getSupportedSessionTypes || host.agent.listPresets
     listSupportedSessionTypes()
+      .then(withOfferedAgentPresets)
       .then(ids => { if (!cancelled) setSupportedPresetIds(ids) })
       .catch(() => { if (!cancelled) setSupportedPresetIds(null) })
     return () => { cancelled = true }
@@ -1103,7 +1107,10 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
   const handleConfirmClose = useCallback((cleanWorktree = false) => {
     if (showCloseConfirm) {
       const terminal = terminals.find(t => t.id === showCloseConfirm)
-      if (terminal?.agentPreset === 'claude-code' || terminal?.agentPreset === 'claude-code-v2' || terminal?.agentPreset === 'claude-code-worktree' || terminal?.agentPreset === 'codex-agent' || terminal?.agentPreset === 'codex-agent-worktree') {
+      if (isAcpAgentPreset(terminal?.agentPreset)) {
+        stopAcpAgentTerminal(terminal)
+        if (cleanWorktree && terminal?.worktreePath) host.worktree.remove(showCloseConfirm, true)
+      } else if (terminal?.agentPreset === 'claude-code' || terminal?.agentPreset === 'claude-code-v2' || terminal?.agentPreset === 'claude-code-worktree' || terminal?.agentPreset === 'codex-agent' || terminal?.agentPreset === 'codex-agent-worktree') {
         host.claude.stopSession(showCloseConfirm)
         if (cleanWorktree && terminal?.agentPreset === 'claude-code-worktree') {
           host.claude.cleanupWorktree(showCloseConfirm, true)
@@ -1128,6 +1135,7 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
     if (!terminal) return
     workspaceStore.setTerminalRuntimeError(id, undefined)
     try {
+      if (restartAcpAgentTerminal(terminal)) return
       if (terminal.agentPreset === 'claude-code' || terminal.agentPreset === 'claude-code-v2' || terminal.agentPreset === 'claude-code-worktree' || terminal.agentPreset === 'codex-agent' || terminal.agentPreset === 'codex-agent-worktree') {
         // Stop and restart Claude session
         await host.claude.stopSession(id)
@@ -1490,10 +1498,9 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
         onAddAgent={handleAddAgent}
         onAddWorker={handleAddWorker}
         detectedProcfiles={detectedProcfiles}
-        agentPresets={getVisiblePresets().filter(p =>
+        agentPresets={getVisiblePresets(undefined, supportedPresetIds).filter(p =>
           p.id !== 'none'
           && (!p.needsGitRepo || isGitRepo)
-          && (supportedPresetIds === null || supportedPresetIds.includes(p.id))
         )}
         onReorder={handleReorderTerminals}
         onCloseTerminal={handleCloseTerminal}

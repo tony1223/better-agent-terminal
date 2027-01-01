@@ -1,0 +1,70 @@
+{
+  "panel": {
+    "opening": "{{name}} を起動しています",
+    "empty": "この会話にはまだ何もありません。",
+    "notLoaded": "以前の会話を読み込めなかったため、{{name}} は新しい会話を開始しました。",
+    "waitingStart": "{{name}} を起動しています",
+    "waitingReply": "{{name}} の応答を待っています",
+    "placeholder": "{{name}} にメッセージを送る…（Enter で送信、Shift+Enter で改行、/ でコマンド一覧）",
+    "placeholderRunning": "{{name}} は作業中です。いま送ったメッセージは次に答えられます。Esc でこのターンを止めます。",
+    "placeholderClosed": "{{name}} は実行されていません。",
+    "send": "送信",
+    "stop": "このターンを止める",
+    "showEarlier": "前の {{count}} 行を表示",
+    "thinking": "思考中",
+    "in": "入力",
+    "out": "出力",
+    "at": "場所",
+    "newFile": "新しいファイル",
+    "diffInPart": "この変更は一部だけ表示されています。",
+    "sending": "送信中",
+    "notSent": "未送信"
+  },
+  "failure": {
+    "title": "{{name}} は実行されていません",
+    "titleUnknown": "このエージェントはここでは使えません",
+    "not_offered": "このエージェントはローカルプロファイルでのみ利用できます。",
+    "agent_not_found": "{{name}} が見つかりません。CLI をインストールし、PATH を確認してください。",
+    "sign_in_required": "{{name}} はこのホストでサインインしていません。そこのターミナルで次のコマンドを実行してから、もう一度試してください：",
+    "folder_not_found": "このセッションのフォルダーはこのホストにありません。",
+    "model_not_offered": "このターミナルで選んだモデルは {{name}} が提供するものではありません。",
+    "worktree_failed": "このセッション用の git worktree を作れなかったため、何も起動していません。",
+    "start_failed": "{{name}} を起動できませんでした。",
+    "agent_failed": "{{name}} はエラーで停止しました。",
+    "retry": "もう一度試す",
+    "useOwnModel": "エージェント自身のモデルを使う",
+    "already_open": "この会話は別のターミナルで開いています。"
+  },
+  "permission": {
+    "title": "{{name}} が続ける前に確認を求めています",
+    "refuse": "拒否してこのターンを終える",
+    "hint": "選択肢を選ぶか、Esc キーでターンを停止してください。",
+    "waiting": "ほかに {{count}} 件が待っています",
+    "failed": "回答は受け付けられませんでした：{{error}}",
+    "expired": "このリクエストはすでに無効です。"
+  },
+  "controls": {
+    "failed": "{{name}} は変更を受け付けませんでした：{{error}}"
+  },
+  "conversations": {
+    "open": "会話",
+    "openTitle": "このフォルダーでの {{name}} の以前の会話",
+    "title": "このフォルダーでの以前の会話",
+    "loading": "一覧を読み込んでいます…",
+    "empty": "以前の会話は見つかりませんでした。",
+    "failed": "一覧を読み込めませんでした：{{error}}",
+    "new": "新しい会話を始める",
+    "current": "表示中",
+    "close": "閉じる",
+    "untitled": "（タイトルなし）"
+  },
+  "status": {
+    "context": "context {{used}} / {{size}}",
+    "tokens": "入力 {{input}} · 出力 {{output}}"
+  },
+  "images": {
+    "remove": "画像を削除",
+    "notTaken": "{{name}} は画像を受け付けません。",
+    "failed": "この画像を読み込めませんでした。"
+  }
+}

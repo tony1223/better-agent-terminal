@@ -42,10 +42,9 @@ function buildItems(isGitRepo: boolean, supportedPresetIds: string[] | null): It
       section: 'Standard',
     },
   ]
-  const presets = getVisiblePresets().filter((p: AgentPreset) =>
+  const presets = getVisiblePresets(undefined, supportedPresetIds).filter((p: AgentPreset) =>
     p.id !== 'none'
     && (!p.needsGitRepo || isGitRepo)
-    && (supportedPresetIds === null || supportedPresetIds.includes(p.id))
   )
   const groups = groupAgentPresetsForMenu(presets)
   for (const p of [...groups.standardAgents, ...groups.standardCli]) {
