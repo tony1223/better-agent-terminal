@@ -521,7 +521,10 @@
   box-sizing: border-box;
 }
 
-/* Fix IME candidate box position - force it to bottom left */
+/* Pin the IME candidate anchor to the bottom left. Opacity stays 1 so the
+   candidate window can attach (opacity 0 hides it from the IME). The control
+   itself must not paint: an inline opacity of 0 cannot beat this !important,
+   and the forced opacity otherwise shows a 1px × 20px bordered box. */
 .terminal-panel .xterm-helper-textarea {
   position: fixed !important;
   bottom: 60px !important;
@@ -532,6 +535,11 @@
   height: 20px !important;
   font-size: 14px !important;
   z-index: 10 !important;
+  background: transparent !important;
+  border: 0 !important;
+  outline: none !important;
+  color: transparent !important;
+  caret-color: transparent !important;
 }
 
 
