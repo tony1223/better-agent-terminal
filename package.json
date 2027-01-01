@@ -46,7 +46,7 @@
     "test:remote-profile-events": "tsx tests/remote-profile-event-routing.test.ts",
     "test:remote-auth-capabilities": "tsx tests/remote-auth-capabilities.test.ts",
     "test:openai-cleanup": "tsx tests/openai-direct-cleanup.test.ts",
-    "test:ask-user-question": "tsx tests/ask-user-question.test.ts",
+    "test:ask-user-question": "tsx tests/ask-user-question.test.ts && tsx tests/pending-prompt-recovery.test.ts && tsx tests/permission-options.test.ts",
     "test:claude-message-guards": "tsx tests/claude-message-guards.test.ts",
     "test:claude-model-groups": "tsx tests/claude-model-groups.test.ts",
     "test:attention-list": "tsx tests/attention-list.test.ts",
@@ -124,8 +124,8 @@
     "test:projects": "node --test node-sidecar/tests/projects.test.mjs && tsx tests/projects-sidebar.test.ts"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.321",
-    "@anthropic-ai/claude-code": "^2.1.321",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
+    "@anthropic-ai/claude-code": "^2.1.358",
     "@anthropic-ai/sdk": "^1.3.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@openai/codex": "0.177.3",

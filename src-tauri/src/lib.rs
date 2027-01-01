@@ -253,6 +253,7 @@ fn app_builder(headless: bool) -> tauri::Builder<tauri::Wry> {
                     std::thread::spawn(move || codex_state.init_unified_on_startup(&handle));
                 }
                 if let Some(window) = app.get_webview_window("main") {
+                    app_cmd::place_and_show_window(&window);
                     app_cmd::attach_window_lifecycle(&window);
                 }
                 remote_cmd::spawn_auto_start_remote_server(app.handle().clone());

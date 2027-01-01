@@ -1,5 +1,5 @@
 //! Workspace/window snapshots and their persistent formats, without window APIs.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,8 +20,354 @@ pub struct WindowSnapshot {
     pub terminals: Value,
     #[serde(default)]
     pub active_terminal_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bounds: Option<Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_bounds"
+    )]
+    pub bounds: Option<WindowBounds>,
+}
+
+/// Outer window frame in physical pixels. When `maximized` is set, the
+/// geometry is the size the window returns to when it is un-maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowBounds {
+    pub fn is_usable(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.width >= 100.0
+            && self.height >= 100.0
+    }
+}
+
+// A malformed bounds value must not make the whole windows.json unreadable.
+fn deserialize_lenient_bounds<'de, D>(deserializer: D) -> Result<Option<WindowBounds>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Replace a window's workspace content while keeping its own position.
+pub fn snapshot_with_bounds(value: Value, bounds: Option<WindowBounds>) -> WindowSnapshot {
+    WindowSnapshot {
+        bounds,
+        ..snapshot_from_workspace_value(value)
+    }
+}
+
+/// A saved window (windows.json entry or profile window) keeps its bounds; a
+/// malformed value is dropped rather than failing the whole window.
+fn snapshot_from_saved_window(value: Value) -> WindowSnapshot {
+    let bounds = value
+        .get("bounds")
+        .cloned()
+        .and_then(|bounds| serde_json::from_value::<WindowBounds>(bounds).ok());
+    snapshot_with_bounds(value, bounds)
+}
+
+/// A detached window starts from its parent's content but not its position,
+/// otherwise it would open exactly on top of the parent.
+pub fn detached_snapshot(parent: &WindowSnapshot) -> WindowSnapshot {
+    WindowSnapshot {
+        bounds: None,
+        ..parent.clone()
+    }
+}
+
+/// Bounds to persist after the window reported `observed`, or `None` when
+/// nothing changed. While maximized only the flag changes, keeping the
+/// restored geometry.
+pub fn next_window_bounds(
+    current: Option<&WindowBounds>,
+    observed: WindowBounds,
+) -> Option<WindowBounds> {
+    if !observed.is_usable() {
+        return None;
+    }
+    let next = match (observed.maximized, current) {
+        // The maximized frame is the monitor, not the user's choice of size;
+        // remember only that it is maximized.
+        (true, Some(current)) => WindowBounds {
+            maximized: true,
+            ..*current
+        },
+        _ => observed,
+    };
+    if current == Some(&next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    /// `Monitor::work_area()` in physical pixels (excludes the taskbar/dock).
+    pub rect: PhysicalRect,
+    pub scale_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlacement {
+    /// Outer frame in physical pixels.
+    pub rect: PhysicalRect,
+    pub maximized: bool,
+    /// Scale factor of the monitor the frame is on.
+    pub scale_factor: f64,
+}
+
+pub const DEFAULT_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
+pub const MIN_WINDOW_SIZE: (f64, f64) = (800.0, 600.0);
+
+/// Where to put a window, without touching any window API.
+///
+/// A saved frame whose title bar is still on some work area is kept there,
+/// shrunk and moved as needed to fit that work area. Otherwise (no record, or
+/// its monitor is gone) the window is centred on the primary work area. Sizes
+/// are in logical pixels and scaled by the chosen monitor; a work area
+/// smaller than `min_logical` wins over the minimum. `None` when no monitor
+/// is known.
+pub fn compute_window_placement(
+    saved: Option<&WindowBounds>,
+    monitors: &[MonitorWorkArea],
+    primary_index: Option<usize>,
+    min_logical: (f64, f64),
+    default_logical: (f64, f64),
+) -> Option<WindowPlacement> {
+    let primary = primary_index
+        .and_then(|index| monitors.get(index))
+        .or_else(|| monitors.first())?;
+    let saved = saved.filter(|saved| saved.is_usable());
+    let home = saved.and_then(|saved| monitor_holding_title_bar(saved, monitors));
+    let monitor = home.unwrap_or(primary);
+    let area = monitor.rect;
+    let scale = if monitor.scale_factor.is_finite() && monitor.scale_factor > 0.0 {
+        monitor.scale_factor
+    } else {
+        1.0
+    };
+    let to_physical = |logical: f64| (logical * scale).round().max(1.0) as u32;
+    let (wanted_width, wanted_height) = match saved {
+        Some(saved) => (saved.width.round() as u32, saved.height.round() as u32),
+        None => (
+            to_physical(default_logical.0),
+            to_physical(default_logical.1),
+        ),
+    };
+    // The minimum applies first, then the work area caps it: a work area
+    // smaller than the minimum wins.
+    let width = wanted_width
+        .max(to_physical(min_logical.0))
+        .min(area.width)
+        .max(1);
+    let height = wanted_height
+        .max(to_physical(min_logical.1))
+        .min(area.height)
+        .max(1);
+    let (x, y) = match (saved, home) {
+        (Some(saved), Some(_)) => (
+            clamp_into(saved.x.round() as i64, area.x, area.width, width),
+            clamp_into(saved.y.round() as i64, area.y, area.height, height),
+        ),
+        _ => (
+            area.x + (area.width.saturating_sub(width) / 2) as i32,
+            area.y + (area.height.saturating_sub(height) / 2) as i32,
+        ),
+    };
+    Some(WindowPlacement {
+        rect: PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        maximized: saved.is_some_and(|saved| saved.maximized),
+        scale_factor: scale,
+    })
+}
+
+/// A placement in points (logical pixels): `(x, y, inner_width, inner_height)`.
+///
+/// macOS takes window positions and sizes in points. tao converts a physical
+/// value with the scale of the screen the window is on *now* and applies the
+/// move asynchronously, so physical values would land wrong when the target
+/// monitor has another scale. Physical coordinates there are points times the
+/// scale of the monitor they belong to, so dividing by the target monitor's
+/// scale gives the points to request. `frame_physical` is the outer minus
+/// inner size measured at `current_scale` (the title bar on macOS).
+pub fn placement_in_points(
+    placement: &WindowPlacement,
+    frame_physical: (u32, u32),
+    current_scale: f64,
+) -> (f64, f64, f64, f64) {
+    let positive = |scale: f64| {
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    };
+    let target = positive(placement.scale_factor);
+    let current = positive(current_scale);
+    let rect = placement.rect;
+    let frame_width = frame_physical.0 as f64 / current;
+    let frame_height = frame_physical.1 as f64 / current;
+    (
+        rect.x as f64 / target,
+        rect.y as f64 / target,
+        (rect.width as f64 / target - frame_width).max(1.0),
+        (rect.height as f64 / target - frame_height).max(1.0),
+    )
+}
+
+// How far below the top edge the title bar is probed, and how much of it has
+// to be on screen for the window to still be draggable there.
+const TITLE_BAR_PROBE_PX: f64 = 16.0;
+const TITLE_BAR_MIN_VISIBLE_PX: f64 = 64.0;
+
+/// The work area showing most of the saved frame's title bar, if any shows
+/// enough of it to grab. Without one the window could not be dragged back.
+fn monitor_holding_title_bar<'a>(
+    saved: &WindowBounds,
+    monitors: &'a [MonitorWorkArea],
+) -> Option<&'a MonitorWorkArea> {
+    let probe_y = saved.y + TITLE_BAR_PROBE_PX.min(saved.height / 2.0);
+    let needed = TITLE_BAR_MIN_VISIBLE_PX.min(saved.width);
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            let area = monitor.rect;
+            let top = area.y as f64;
+            let bottom = top + area.height as f64;
+            if probe_y < top || probe_y >= bottom {
+                return None;
+            }
+            let left = (area.x as f64).max(saved.x);
+            let right = (area.x as f64 + area.width as f64).min(saved.x + saved.width);
+            let visible = right - left;
+            (visible >= needed).then_some((monitor, visible))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(monitor, _)| monitor)
+}
+
+/// Clamp a start coordinate so a span of `size` stays inside
+/// `[area_start, area_start + area_size)`. `size` never exceeds `area_size`.
+fn clamp_into(start: i64, area_start: i32, area_size: u32, size: u32) -> i32 {
+    let low = area_start as i64;
+    let high = low + area_size as i64 - size as i64;
+    start.clamp(low, high.max(low)) as i32
+}
+
+impl WindowPlacement {
+    /// The frame this placement is expected to produce, for telling our own
+    /// placement apart from a later user move.
+    pub fn frame(&self) -> WindowBounds {
+        WindowBounds {
+            x: self.rect.x as f64,
+            y: self.rect.y as f64,
+            width: self.rect.width as f64,
+            height: self.rect.height as f64,
+            maximized: self.maximized,
+        }
+    }
+}
+
+/// How far each edge may drift from the requested frame and still count as
+/// our own placement (rounding of scaled frames, async moves on macOS).
+pub const PLACEMENT_TOLERANCE_PX: f64 = 2.0;
+
+/// Whether `observed` is the frame a placement asked for: every edge within
+/// [`PLACEMENT_TOLERANCE_PX`], or both maximized.
+pub fn matches_placement(expected: &WindowBounds, observed: &WindowBounds) -> bool {
+    // A maximized frame is the monitor's, so only the state is comparable.
+    if expected.maximized || observed.maximized {
+        return expected.maximized && observed.maximized;
+    }
+    let near = |a: f64, b: f64| (a - b).abs() <= PLACEMENT_TOLERANCE_PX;
+    near(expected.x, observed.x)
+        && near(expected.y, observed.y)
+        && near(expected.x + expected.width, observed.x + observed.width)
+        && near(expected.y + expected.height, observed.y + observed.height)
+}
+
+/// What a settle waiter should do after its delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleCheck {
+    /// No move/resize arrived since: read the frame now and save it.
+    Save,
+    /// More events arrived; wait again for this generation.
+    WaitAgain(u64),
+    /// The window is gone; drop the pending save.
+    Abandon,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SettleState {
+    generation: u64,
+    waiting: bool,
+}
+
+/// Per-window debounce for move/resize events. A burst of events (a drag, or
+/// the Moved/Resized pair Windows sends before a maximize has updated its
+/// state) is saved once, from the frame read after the burst has settled.
+#[derive(Debug, Default)]
+pub struct BoundsSettleTracker {
+    windows: HashMap<String, SettleState>,
+}
+
+impl BoundsSettleTracker {
+    /// Record a move/resize. Returns the generation a new waiter should
+    /// watch, or `None` when a waiter for this window is already pending.
+    pub fn note_event(&mut self, window_id: &str) -> Option<u64> {
+        let state = self.windows.entry(window_id.to_string()).or_default();
+        state.generation = state.generation.wrapping_add(1);
+        if state.waiting {
+            return None;
+        }
+        state.waiting = true;
+        Some(state.generation)
+    }
+
+    /// Called by the waiter after the settle delay with the generation it
+    /// was watching.
+    pub fn check(&mut self, window_id: &str, seen: u64) -> SettleCheck {
+        let Some(state) = self.windows.get_mut(window_id) else {
+            return SettleCheck::Abandon;
+        };
+        if state.generation == seen {
+            state.waiting = false;
+            SettleCheck::Save
+        } else {
+            SettleCheck::WaitAgain(state.generation)
+        }
+    }
+
+    /// The window closed; any pending waiter abandons its save.
+    pub fn forget(&mut self, window_id: &str) {
+        self.windows.remove(window_id);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,14 +796,76 @@ pub fn best_existing_profile_entry(entries: &[WindowEntry]) -> Option<WindowEntr
         .cloned()
 }
 
-pub fn bounds_tuple(value: &Value) -> Option<(f64, f64, f64, f64)> {
-    Some((
-        value.get("x")?.as_f64()?,
-        value.get("y")?.as_f64()?,
-        value.get("width")?.as_f64()?,
-        value.get("height")?.as_f64()?,
-    ))
-    .filter(|(_, _, width, height)| *width >= 100.0 && *height >= 100.0)
+/// Profile and content a brand-new main entry borrows from the most recent
+/// window. Only the content: the other window's position stays its own.
+pub fn main_seed_from_entries(entries: &[WindowEntry]) -> Option<(String, WindowSnapshot)> {
+    best_existing_profile_entry(entries)
+        .map(|seed| (seed.profile_id, detached_snapshot(&seed.snapshot)))
+}
+
+/// A reseeded main entry takes the new content but keeps its own position.
+pub fn reseed_entry_keeping_bounds(current: &WindowEntry, mut seeded: WindowEntry) -> WindowEntry {
+    seeded.snapshot.bounds = current.snapshot.bounds;
+    seeded
+}
+
+/// Store a workspace save from the renderer, keeping the window's position.
+pub fn apply_saved_workspace(entry: &mut WindowEntry, value: Value) {
+    entry.snapshot = snapshot_with_bounds(value, entry.snapshot.bounds);
+    entry.last_active_at = now_millis();
+}
+
+/// Load a profile's workspace into `window_id` (creating its entry when
+/// missing) and return the updated entry. The window keeps its position.
+pub fn load_profile_workspace_into_entries(
+    entries: &mut Vec<WindowEntry>,
+    window_id: &str,
+    profile_id: &str,
+    workspace: Value,
+) -> WindowEntry {
+    let mut entry = entries
+        .iter()
+        .find(|entry| entry.id == window_id)
+        .cloned()
+        .unwrap_or_else(|| WindowEntry {
+            id: window_id.to_string(),
+            profile_id: profile_id.to_string(),
+            snapshot: empty_snapshot(),
+            detached_workspace_id: None,
+            detached_parent_window_id: None,
+            last_active_at: now_millis(),
+        });
+    entry.profile_id = profile_id.to_string();
+    entry.snapshot = snapshot_with_bounds(workspace, entry.snapshot.bounds);
+    entry.detached_workspace_id = None;
+    entry.detached_parent_window_id = None;
+    entry.last_active_at = now_millis();
+    if let Some(slot) = entries
+        .iter_mut()
+        .find(|candidate| candidate.id == window_id)
+    {
+        *slot = entry.clone();
+    } else {
+        entries.push(entry.clone());
+    }
+    entry
+}
+
+/// Entry for a workspace detached out of `parent`: the parent's content and
+/// profile, but not its position.
+pub fn detached_entry_from_parent(
+    parent: WindowEntry,
+    workspace_id: &str,
+    parent_window_id: &str,
+) -> WindowEntry {
+    WindowEntry {
+        id: make_detached_window_id(workspace_id),
+        snapshot: detached_snapshot(&parent.snapshot),
+        profile_id: parent.profile_id,
+        detached_workspace_id: Some(workspace_id.to_string()),
+        detached_parent_window_id: Some(parent_window_id.to_string()),
+        last_active_at: now_millis(),
+    }
 }
 
 pub fn remove_profile_window_entries(entries: &mut Vec<WindowEntry>, profile_id: &str) {
@@ -613,7 +1021,7 @@ pub fn read_profile_snapshot_at(path: &Path) -> Vec<WindowSnapshot> {
             windows
                 .iter()
                 .cloned()
-                .map(snapshot_from_workspace_value)
+                .map(snapshot_from_saved_window)
                 .filter(snapshot_has_content)
                 .collect::<Vec<_>>()
         })
@@ -997,16 +1405,27 @@ mod tests {
     }
 
     #[test]
-    fn bounds_tuple_rejects_missing_or_tiny_bounds() {
+    fn window_bounds_reject_missing_or_tiny_values() {
+        let parse = |value: Value| {
+            serde_json::from_value::<WindowBounds>(value)
+                .ok()
+                .filter(WindowBounds::is_usable)
+        };
         assert_eq!(
-            bounds_tuple(&json!({"x": 10, "y": 20, "width": 1200, "height": 800})),
-            Some((10.0, 20.0, 1200.0, 800.0))
+            parse(json!({"x": 10, "y": 20, "width": 1200, "height": 800})),
+            Some(WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 1200.0,
+                height: 800.0,
+                maximized: false,
+            })
         );
         assert_eq!(
-            bounds_tuple(&json!({"x": 10, "y": 20, "width": 80, "height": 800})),
+            parse(json!({"x": 10, "y": 20, "width": 80, "height": 800})),
             None
         );
-        assert_eq!(bounds_tuple(&json!({"x": 10, "width": 1200})), None);
+        assert_eq!(parse(json!({"x": 10, "width": 1200})), None);
     }
 
     #[test]
@@ -1454,5 +1873,509 @@ mod tests {
         assert_eq!(target.snapshot.active_workspace_id.as_deref(), Some("w1"));
         assert_eq!(target.snapshot.active_terminal_id.as_deref(), Some("t1"));
         assert_eq!(target.snapshot.terminals.as_array().unwrap().len(), 3);
+    }
+
+    fn bounds(x: f64, y: f64, width: f64, height: f64) -> WindowBounds {
+        WindowBounds {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        }
+    }
+
+    fn monitor(x: i32, y: i32, width: u32, height: u32, scale_factor: f64) -> MonitorWorkArea {
+        MonitorWorkArea {
+            rect: PhysicalRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            scale_factor,
+        }
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysicalRect {
+        PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn place(saved: Option<&WindowBounds>, monitors: &[MonitorWorkArea]) -> WindowPlacement {
+        compute_window_placement(
+            saved,
+            monitors,
+            Some(0),
+            MIN_WINDOW_SIZE,
+            DEFAULT_WINDOW_SIZE,
+        )
+        .expect("placement")
+    }
+
+    #[test]
+    fn workspace_save_keeps_the_window_position() {
+        let saved = bounds(10.0, 20.0, 1200.0, 800.0);
+        let snapshot = snapshot_with_bounds(json!({"workspaces": [{"id": "w1"}]}), Some(saved));
+        assert_eq!(snapshot.bounds, Some(saved));
+        assert_eq!(snapshot.workspaces[0]["id"], "w1");
+    }
+
+    #[test]
+    fn detached_window_does_not_inherit_parent_position() {
+        let mut parent = snapshot_from_workspace_value(json!({"workspaces": [{"id": "w1"}]}));
+        parent.bounds = Some(bounds(10.0, 20.0, 1200.0, 800.0));
+        let detached = detached_snapshot(&parent);
+        assert_eq!(detached.bounds, None);
+        assert_eq!(detached.workspaces, parent.workspaces);
+    }
+
+    #[test]
+    fn profile_snapshot_round_trips_window_positions() {
+        let store = TempStore::new();
+        let path = store.0.join("profiles/p.json");
+        let mut first = snapshot_from_workspace_value(json!({"workspaces": [{"id": "w1"}]}));
+        first.bounds = Some(WindowBounds {
+            maximized: true,
+            ..bounds(10.0, 20.0, 1200.0, 800.0)
+        });
+        let second = snapshot_from_workspace_value(json!({"workspaces": [{"id": "w2"}]}));
+        write_profile_snapshot_at(&path, "p", "P", &[first.clone(), second]);
+        let restored = read_profile_snapshot_at(&path);
+        assert_eq!(restored[0].bounds, first.bounds);
+        assert_eq!(restored[1].bounds, None);
+    }
+
+    #[test]
+    fn legacy_and_malformed_bounds_still_load_the_registry() {
+        let store = TempStore::new();
+        let path = store.0.join("windows.json");
+        write_workspace_text_at(
+            &path,
+            r#"[
+              {"id":"main","profileId":"default","lastActiveAt":1,"workspaces":[],"terminals":[],
+               "bounds":{"x":-7.0,"y":0.0,"width":1294.0,"height":807.0}},
+              {"id":"other","profileId":"default","lastActiveAt":2,"workspaces":[],"terminals":[],
+               "bounds":{"x":"bad"}}
+            ]"#,
+        )
+        .unwrap();
+        let entries = load_entries_at(&path);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].snapshot.bounds,
+            Some(bounds(-7.0, 0.0, 1294.0, 807.0))
+        );
+        assert_eq!(entries[1].snapshot.bounds, None);
+    }
+
+    #[test]
+    fn bounds_updates_skip_unchanged_values_and_keep_restored_size_when_maximized() {
+        let normal = bounds(100.0, 50.0, 1200.0, 800.0);
+        assert_eq!(next_window_bounds(None, normal), Some(normal));
+        assert_eq!(next_window_bounds(Some(&normal), normal), None);
+        let moved = bounds(300.0, 50.0, 1200.0, 800.0);
+        assert_eq!(next_window_bounds(Some(&normal), moved), Some(moved));
+
+        let maximized_frame = WindowBounds {
+            maximized: true,
+            ..bounds(-8.0, -8.0, 1936.0, 1048.0)
+        };
+        let maximized = next_window_bounds(Some(&normal), maximized_frame).unwrap();
+        assert_eq!(
+            maximized,
+            WindowBounds {
+                maximized: true,
+                ..normal
+            }
+        );
+        assert_eq!(next_window_bounds(Some(&maximized), maximized_frame), None);
+        // Un-maximizing reports the restored frame and clears the flag.
+        assert_eq!(next_window_bounds(Some(&maximized), normal), Some(normal));
+        // Maximized with no prior record: keep the frame so there is something to restore.
+        assert_eq!(
+            next_window_bounds(None, maximized_frame),
+            Some(maximized_frame)
+        );
+        assert_eq!(
+            next_window_bounds(Some(&normal), bounds(0.0, 0.0, 80.0, 800.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn placement_keeps_a_saved_frame_that_fits() {
+        let saved = bounds(200.0, 100.0, 1200.0, 800.0);
+        let placement = place(Some(&saved), &[monitor(0, 0, 1920, 1040, 1.0)]);
+        assert_eq!(placement.rect, rect(200, 100, 1200, 800));
+        assert!(!placement.maximized);
+    }
+
+    #[test]
+    fn placement_shrinks_and_moves_a_saved_frame_into_its_work_area() {
+        // Title bar is on the second monitor; frame hangs off its bottom-right.
+        let monitors = [
+            monitor(0, 0, 1920, 1040, 1.0),
+            monitor(1920, 0, 1600, 860, 1.0),
+        ];
+        let saved = bounds(3000.0, 300.0, 1800.0, 1000.0);
+        let placement = place(Some(&saved), &monitors);
+        assert_eq!(placement.rect, rect(1920, 0, 1600, 860));
+
+        let saved = bounds(2900.0, 400.0, 1000.0, 700.0);
+        let placement = place(Some(&saved), &monitors);
+        assert_eq!(placement.rect, rect(2520, 160, 1000, 700));
+    }
+
+    #[test]
+    fn placement_keeps_maximized_flag() {
+        let saved = WindowBounds {
+            maximized: true,
+            ..bounds(200.0, 100.0, 1200.0, 800.0)
+        };
+        let placement = place(Some(&saved), &[monitor(0, 0, 1920, 1040, 1.0)]);
+        assert!(placement.maximized);
+        assert_eq!(placement.rect, rect(200, 100, 1200, 800));
+    }
+
+    #[test]
+    fn placement_centres_on_primary_without_a_record() {
+        let monitors = [
+            monitor(-1920, 0, 1920, 1040, 1.0),
+            monitor(0, 0, 2560, 1400, 1.0),
+        ];
+        let placement = compute_window_placement(
+            None,
+            &monitors,
+            Some(1),
+            MIN_WINDOW_SIZE,
+            DEFAULT_WINDOW_SIZE,
+        )
+        .unwrap();
+        assert_eq!(placement.rect, rect(640, 300, 1280, 800));
+        assert!(!placement.maximized);
+    }
+
+    #[test]
+    fn placement_shrinks_default_size_on_scaled_1080p() {
+        // 1920x1080 at 150%: work area 1920x1032 physical; 1280x800 logical is
+        // 1920x1200 physical and must shrink to the work area.
+        let placement = place(None, &[monitor(0, 0, 1920, 1032, 1.5)]);
+        assert_eq!(placement.rect, rect(0, 0, 1920, 1032));
+        // 125%: 1600x1000 physical fits in 1920x1032 and is centred.
+        let placement = place(None, &[monitor(0, 0, 1920, 1032, 1.25)]);
+        assert_eq!(placement.rect, rect(160, 16, 1600, 1000));
+    }
+
+    #[test]
+    fn placement_recentres_when_the_saved_monitor_is_gone() {
+        let saved = bounds(4000.0, 200.0, 1000.0, 700.0);
+        let placement = place(Some(&saved), &[monitor(0, 0, 1920, 1040, 1.0)]);
+        assert_eq!(placement.rect, rect(460, 170, 1000, 700));
+        // Only the bottom edge visible: the title bar is off-screen, so recentre.
+        let saved = bounds(200.0, -650.0, 1000.0, 700.0);
+        let placement = place(Some(&saved), &[monitor(0, 0, 1920, 1040, 1.0)]);
+        assert_eq!(placement.rect, rect(460, 170, 1000, 700));
+        // Unknown primary index falls back to the first monitor.
+        let placement = compute_window_placement(
+            None,
+            &[monitor(0, 0, 1920, 1040, 1.0)],
+            Some(5),
+            MIN_WINDOW_SIZE,
+            DEFAULT_WINDOW_SIZE,
+        )
+        .unwrap();
+        assert_eq!(placement.rect, rect(320, 120, 1280, 800));
+    }
+
+    #[test]
+    fn placement_applies_minimum_size_unless_the_work_area_is_smaller() {
+        let saved = bounds(100.0, 100.0, 300.0, 200.0);
+        let placement = place(Some(&saved), &[monitor(0, 0, 1920, 1040, 1.0)]);
+        assert_eq!(placement.rect, rect(100, 100, 800, 600));
+        // Minimum scales with the monitor: 800x600 at 200% is 1600x1200.
+        let placement = place(Some(&saved), &[monitor(0, 0, 3840, 2080, 2.0)]);
+        assert_eq!(placement.rect, rect(100, 100, 1600, 1200));
+        // Work area smaller than the minimum wins.
+        let placement = place(Some(&saved), &[monitor(0, 0, 700, 500, 1.0)]);
+        assert_eq!(placement.rect, rect(0, 0, 700, 500));
+        let placement = place(None, &[monitor(0, 0, 700, 500, 1.0)]);
+        assert_eq!(placement.rect, rect(0, 0, 700, 500));
+    }
+
+    #[test]
+    fn placement_needs_a_monitor() {
+        assert_eq!(
+            compute_window_placement(None, &[], Some(0), MIN_WINDOW_SIZE, DEFAULT_WINDOW_SIZE),
+            None
+        );
+    }
+
+    fn entry_with(id: &str, profile_id: &str, workspace_id: &str, at: i64) -> WindowEntry {
+        WindowEntry {
+            id: id.into(),
+            profile_id: profile_id.into(),
+            snapshot: snapshot_from_workspace_value(json!({"workspaces": [{"id": workspace_id}]})),
+            detached_workspace_id: None,
+            detached_parent_window_id: None,
+            last_active_at: at,
+        }
+    }
+
+    #[test]
+    fn placement_frame_is_the_requested_outer_frame() {
+        let placement = WindowPlacement {
+            rect: rect(-1700, 40, 1600, 900),
+            maximized: false,
+            scale_factor: 1.0,
+        };
+        assert_eq!(placement.frame(), bounds(-1700.0, 40.0, 1600.0, 900.0));
+        let placement = WindowPlacement {
+            maximized: true,
+            ..placement
+        };
+        assert!(placement.frame().maximized);
+    }
+
+    #[test]
+    fn placement_match_allows_two_pixels_per_edge() {
+        let expected = bounds(100.0, 50.0, 1200.0, 800.0);
+        assert!(matches_placement(&expected, &expected));
+        assert!(matches_placement(
+            &expected,
+            &bounds(102.0, 48.0, 1199.0, 803.0)
+        ));
+        // Left edge 3 px off.
+        assert!(!matches_placement(
+            &expected,
+            &bounds(97.0, 50.0, 1203.0, 800.0)
+        ));
+        // Right edge 3 px off.
+        assert!(!matches_placement(
+            &expected,
+            &bounds(100.0, 50.0, 1203.0, 800.0)
+        ));
+        // Bottom edge 3 px off.
+        assert!(!matches_placement(
+            &expected,
+            &bounds(100.0, 50.0, 1200.0, 803.0)
+        ));
+        // A frame somewhere else entirely is not ours.
+        assert!(!matches_placement(
+            &expected,
+            &bounds(0.0, 0.0, 1280.0, 800.0)
+        ));
+    }
+
+    #[test]
+    fn placement_in_points_uses_the_target_monitor_scale() {
+        // Saved on a 1.0 external display, window currently on a 2.0 Retina
+        // screen with a 28 pt title bar (56 physical px there).
+        let external = WindowPlacement {
+            rect: rect(1600, 100, 1200, 800),
+            maximized: false,
+            scale_factor: 1.0,
+        };
+        assert_eq!(
+            placement_in_points(&external, (0, 56), 2.0),
+            (1600.0, 100.0, 1200.0, 772.0)
+        );
+        // Back onto the Retina screen while the window sits on the 1.0 one.
+        let retina = WindowPlacement {
+            rect: rect(200, 100, 2400, 1600),
+            maximized: false,
+            scale_factor: 2.0,
+        };
+        assert_eq!(
+            placement_in_points(&retina, (0, 28), 1.0),
+            (100.0, 50.0, 1200.0, 772.0)
+        );
+        // A bogus scale falls back to 1.0 instead of dividing by zero.
+        let bogus = WindowPlacement {
+            scale_factor: 0.0,
+            ..external
+        };
+        assert_eq!(
+            placement_in_points(&bogus, (0, 0), f64::NAN),
+            (1600.0, 100.0, 1200.0, 800.0)
+        );
+    }
+
+    #[test]
+    fn placement_carries_the_chosen_monitor_scale() {
+        let monitors = [
+            MonitorWorkArea {
+                rect: rect(0, 0, 2880, 1750),
+                scale_factor: 2.0,
+            },
+            MonitorWorkArea {
+                rect: rect(2880, 0, 1920, 1040),
+                scale_factor: 1.0,
+            },
+        ];
+        let saved = bounds(3000.0, 100.0, 1200.0, 800.0);
+        let placement = compute_window_placement(
+            Some(&saved),
+            &monitors,
+            Some(0),
+            MIN_WINDOW_SIZE,
+            DEFAULT_WINDOW_SIZE,
+        )
+        .unwrap();
+        assert_eq!(placement.scale_factor, 1.0);
+        let centred = compute_window_placement(
+            None,
+            &monitors,
+            Some(0),
+            MIN_WINDOW_SIZE,
+            DEFAULT_WINDOW_SIZE,
+        )
+        .unwrap();
+        assert_eq!(centred.scale_factor, 2.0);
+    }
+
+    #[test]
+    fn placement_match_compares_maximized_state_not_geometry() {
+        let expected = WindowBounds {
+            maximized: true,
+            ..bounds(100.0, 50.0, 1200.0, 800.0)
+        };
+        let maximized_frame = WindowBounds {
+            maximized: true,
+            ..bounds(-8.0, -8.0, 1936.0, 1048.0)
+        };
+        assert!(matches_placement(&expected, &maximized_frame));
+        // Not maximized (yet): not the placement we asked for.
+        assert!(!matches_placement(
+            &expected,
+            &bounds(100.0, 50.0, 1200.0, 800.0)
+        ));
+        // Expected a normal frame but the window is maximized.
+        assert!(!matches_placement(
+            &bounds(100.0, 50.0, 1200.0, 800.0),
+            &WindowBounds {
+                maximized: true,
+                ..bounds(100.0, 50.0, 1200.0, 800.0)
+            }
+        ));
+    }
+
+    #[test]
+    fn settle_tracker_saves_once_after_the_last_event() {
+        let mut tracker = BoundsSettleTracker::default();
+        // First event starts a waiter; the burst after it does not.
+        let seen = tracker.note_event("main").expect("start a waiter");
+        assert_eq!(tracker.note_event("main"), None);
+        assert_eq!(tracker.note_event("main"), None);
+        // The waiter wakes while events kept coming: wait for the latest.
+        let SettleCheck::WaitAgain(latest) = tracker.check("main", seen) else {
+            panic!("expected to wait again");
+        };
+        assert_ne!(latest, seen);
+        // Quiet since: save exactly once.
+        assert_eq!(tracker.check("main", latest), SettleCheck::Save);
+        // The next event after a save starts a new waiter.
+        assert!(tracker.note_event("main").is_some());
+    }
+
+    #[test]
+    fn settle_tracker_keeps_windows_apart_and_abandons_closed_ones() {
+        let mut tracker = BoundsSettleTracker::default();
+        let main = tracker.note_event("main").unwrap();
+        let other = tracker.note_event("other").unwrap();
+        assert_eq!(tracker.note_event("other"), None);
+        assert_eq!(tracker.check("main", main), SettleCheck::Save);
+        assert!(matches!(
+            tracker.check("other", other),
+            SettleCheck::WaitAgain(_)
+        ));
+        let seen = tracker.note_event("main").unwrap();
+        tracker.forget("main");
+        assert_eq!(tracker.check("main", seen), SettleCheck::Abandon);
+    }
+
+    #[test]
+    fn new_main_entry_takes_content_but_not_bounds_from_another_window() {
+        let mut other = entry_with("profile-work-1-1", "work", "w1", 5);
+        other.snapshot.bounds = Some(bounds(400.0, 300.0, 1000.0, 700.0));
+        let (profile_id, snapshot) = main_seed_from_entries(&[other.clone()]).unwrap();
+        assert_eq!(profile_id, "work");
+        assert_eq!(snapshot.workspaces, other.snapshot.workspaces);
+        assert_eq!(snapshot.bounds, None);
+        assert!(main_seed_from_entries(&[]).is_none());
+    }
+
+    #[test]
+    fn reseeded_main_entry_keeps_its_own_bounds() {
+        let mut current = entry_with("main", "default", "old", 1);
+        current.snapshot.bounds = Some(bounds(10.0, 20.0, 1200.0, 800.0));
+        let mut seeded = entry_with("main", "work", "new", 2);
+        seeded.snapshot.bounds = Some(bounds(400.0, 300.0, 1000.0, 700.0));
+        let reseeded = reseed_entry_keeping_bounds(&current, seeded);
+        assert_eq!(reseeded.snapshot.bounds, current.snapshot.bounds);
+        assert_eq!(reseeded.snapshot.workspaces[0]["id"], "new");
+        assert_eq!(reseeded.profile_id, "work");
+    }
+
+    #[test]
+    fn saving_a_workspace_keeps_the_entry_bounds() {
+        let mut entry = entry_with("main", "default", "old", 1);
+        entry.snapshot.bounds = Some(bounds(10.0, 20.0, 1200.0, 800.0));
+        apply_saved_workspace(&mut entry, json!({"workspaces": [{"id": "new"}]}));
+        assert_eq!(
+            entry.snapshot.bounds,
+            Some(bounds(10.0, 20.0, 1200.0, 800.0))
+        );
+        assert_eq!(entry.snapshot.workspaces[0]["id"], "new");
+        assert!(entry.last_active_at > 1);
+    }
+
+    #[test]
+    fn loading_a_profile_keeps_the_window_bounds() {
+        let mut main = entry_with("main", "default", "old", 1);
+        main.snapshot.bounds = Some(bounds(10.0, 20.0, 1200.0, 800.0));
+        main.detached_workspace_id = Some("stale".into());
+        let mut entries = vec![main];
+        let loaded = load_profile_workspace_into_entries(
+            &mut entries,
+            "main",
+            "work",
+            json!({"workspaces": [{"id": "new"}]}),
+        );
+        assert_eq!(
+            loaded.snapshot.bounds,
+            Some(bounds(10.0, 20.0, 1200.0, 800.0))
+        );
+        assert_eq!(loaded.profile_id, "work");
+        assert_eq!(loaded.detached_workspace_id, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].snapshot.bounds, loaded.snapshot.bounds);
+        assert_eq!(entries[0].snapshot.workspaces[0]["id"], "new");
+        // A window without an entry gets one, with no bounds to keep.
+        let created = load_profile_workspace_into_entries(
+            &mut entries,
+            "profile-work-1-2",
+            "work",
+            json!({"workspaces": [{"id": "w2"}]}),
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(created.snapshot.bounds, None);
+    }
+
+    #[test]
+    fn detached_entry_does_not_inherit_parent_bounds() {
+        let mut parent = entry_with("main", "work", "w1", 1);
+        parent.snapshot.bounds = Some(bounds(10.0, 20.0, 1200.0, 800.0));
+        let detached = detached_entry_from_parent(parent.clone(), "w1", "main");
+        assert_eq!(detached.snapshot.bounds, None);
+        assert_eq!(detached.snapshot.workspaces, parent.snapshot.workspaces);
+        assert_eq!(detached.profile_id, "work");
+        assert_eq!(detached.detached_workspace_id.as_deref(), Some("w1"));
+        assert_eq!(detached.detached_parent_window_id.as_deref(), Some("main"));
+        assert!(detached.id.starts_with("detached-w1-"));
     }
 }

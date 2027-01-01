@@ -51,7 +51,11 @@ import {
   latencySampleIsUseful,
 } from '../lib/latency-sample.mjs'
 import { existsSync, statSync } from 'node:fs'
-import { autoCompactWindowForClaudeSelection, sdkModelForClaudeSelection } from '../lib/models.mjs'
+import {
+  autoCompactWindowForClaudeSelection,
+  contextOnlyWindowForClaudeSelection,
+  sdkModelForClaudeSelection,
+} from '../lib/models.mjs'
 import { loadInstalledPlugins, dataUrlToContentBlock } from '../lib/plugins.mjs'
 import { resolveClaudeCliBinaryWithInstall } from './claude-auth.mjs'
 import { buildCanUseTool } from './claude-permission.mjs'
@@ -1005,8 +1009,12 @@ async function buildQueryOptions(s, sessionId, prompt, fastModeSnapshot) {
   const installedPlugins = await loadInstalledPlugins()
   if (installedPlugins.length > 0) queryOptions.plugins = installedPlugins
   queryOptions.canUseTool = (toolName, input, opts) => buildCanUseTool(s, sessionId, toolName, input, opts)
-  if (s.autoCompactWindow) {
-    queryOptions.env = { ...process.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(s.autoCompactWindow) }
+  // A `:1m` preset means "compact only at the full window". Leaving the env
+  // unset used to give exactly that, but Claude Code now defaults to an earlier
+  // "auto" window, so state the full window explicitly.
+  const compactWindow = s.autoCompactWindow || contextOnlyWindowForClaudeSelection(s.model)
+  if (compactWindow) {
+    queryOptions.env = { ...process.env, CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactWindow) }
   }
   if (s.sdkSessionId) {
     queryOptions.resume = s.sdkSessionId

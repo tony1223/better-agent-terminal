@@ -174,9 +174,9 @@ fn initial_entry_for_window(
         return entry;
     }
 
-    if let Some(seed) = best_existing_profile_entry(entries) {
-        entry.profile_id = seed.profile_id;
-        entry.snapshot = seed.snapshot;
+    if let Some((profile_id, snapshot)) = main_seed_from_entries(entries) {
+        entry.profile_id = profile_id;
+        entry.snapshot = snapshot;
     }
     entry
 }
@@ -191,7 +191,8 @@ pub fn ensure_entry(app: &AppHandle, window_id: &str) -> WindowEntry {
             return entry;
         }
 
-        let seeded = initial_entry_for_window(app, &entries, window_id);
+        let seeded =
+            reseed_entry_keeping_bounds(&entry, initial_entry_for_window(app, &entries, window_id));
         if snapshot_has_content(&seeded.snapshot) {
             entries[index] = seeded.clone();
             persist_entries(app, &entries);
@@ -268,40 +269,30 @@ pub fn live_profile_window_count(app: &AppHandle, profile_id: &str) -> usize {
         .count()
 }
 
-pub fn window_bounds(app: &AppHandle, window_id: &str) -> Option<(f64, f64, f64, f64)> {
+pub fn window_bounds(app: &AppHandle, window_id: &str) -> Option<WindowBounds> {
     let state = app.state::<WindowRegistryState>();
     let mut entries = state.entries.lock().unwrap();
     ensure_entries_ready(app, &mut entries);
     entries
         .iter()
         .find(|entry| entry.id == window_id)
-        .and_then(|entry| entry.snapshot.bounds.as_ref())
-        .and_then(bounds_tuple)
+        .and_then(|entry| entry.snapshot.bounds)
+        .filter(WindowBounds::is_usable)
 }
 
-pub fn update_window_bounds(
-    app: &AppHandle,
-    window_id: &str,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-) {
-    if width < 100.0 || height < 100.0 {
-        return;
-    }
+/// Record the outer frame (physical pixels) a window reported. Writes nothing
+/// when the stored bounds already match.
+pub fn update_window_bounds(app: &AppHandle, window_id: &str, observed: WindowBounds) {
     let state = app.state::<WindowRegistryState>();
     let mut entries = state.entries.lock().unwrap();
     ensure_entries_ready(app, &mut entries);
     let Some(entry) = entries.iter_mut().find(|entry| entry.id == window_id) else {
         return;
     };
-    entry.snapshot.bounds = Some(json!({
-        "x": x,
-        "y": y,
-        "width": width,
-        "height": height,
-    }));
+    let Some(next) = next_window_bounds(entry.snapshot.bounds.as_ref(), observed) else {
+        return;
+    };
+    entry.snapshot.bounds = Some(next);
     entry.last_active_at = now_millis();
     let profile_id = entry.profile_id.clone();
     persist_entries(app, &entries);
@@ -512,8 +503,7 @@ pub fn save_workspace_json(app: &AppHandle, window_id: &str, data: &str) -> bool
     };
     let mut entry = entries[slot_index].clone();
     apply_runtime_workspace_meta(&mut value, &entry.profile_id, &runtime_meta);
-    entry.snapshot = snapshot_from_workspace_value(value);
-    entry.last_active_at = now_millis();
+    apply_saved_workspace(&mut entry, value);
     entries[slot_index] = entry.clone();
     persist_entries(app, &entries);
     if window_id == "main" {
@@ -546,31 +536,7 @@ pub fn load_profile_workspace_into_window(
     apply_runtime_workspace_meta(&mut workspace, profile_id, &runtime_meta);
     let mut entries = state.entries.lock().unwrap();
     ensure_entries_ready(app, &mut entries);
-    let mut entry = entries
-        .iter()
-        .find(|entry| entry.id == window_id)
-        .cloned()
-        .unwrap_or_else(|| WindowEntry {
-            id: window_id.to_string(),
-            profile_id: profile_id.to_string(),
-            snapshot: empty_snapshot(),
-            detached_workspace_id: None,
-            detached_parent_window_id: None,
-            last_active_at: now_millis(),
-        });
-    entry.profile_id = profile_id.to_string();
-    entry.snapshot = snapshot_from_workspace_value(workspace);
-    entry.detached_workspace_id = None;
-    entry.detached_parent_window_id = None;
-    entry.last_active_at = now_millis();
-    if let Some(slot) = entries
-        .iter_mut()
-        .find(|candidate| candidate.id == window_id)
-    {
-        *slot = entry.clone();
-    } else {
-        entries.push(entry.clone());
-    }
+    let entry = load_profile_workspace_into_entries(&mut entries, window_id, profile_id, workspace);
     persist_entries(app, &entries);
     if window_id == "main" {
         write_global_workspace(app, &entry.snapshot);
@@ -766,14 +732,7 @@ pub fn create_detached_entry(
     {
         return None;
     }
-    let entry = WindowEntry {
-        id: make_detached_window_id(workspace_id),
-        profile_id: parent.profile_id,
-        snapshot: parent.snapshot,
-        detached_workspace_id: Some(workspace_id.to_string()),
-        detached_parent_window_id: Some(parent_window_id.to_string()),
-        last_active_at: now_millis(),
-    };
+    let entry = detached_entry_from_parent(parent, workspace_id, parent_window_id);
     entries.push(entry.clone());
     Some(entry)
 }
