@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { prepareTauriBundleMode } from '../scripts/prepare-tauri-bundle-mode.mjs'
+import { desktopMatrix } from '../.github/actions/desktop/plan.mjs'
+import { install, installCpus } from '../.github/actions/desktop/install.mjs'
+import { isolateBundle, sharedBinaries, tauriArgs } from '../.github/actions/desktop/bundle.mjs'
+
+const packaging = await readFile('.github/actions/desktop/action.yml', 'utf8')
+const warming = await readFile('.github/workflows/warm-release.yml', 'utf8')
 
 const [cargo, buildScript, lib, main, serverMain, update, config, packageJson, markerScript, modeBuildScript, workflow] = await Promise.all([
   readFile('src-tauri/Cargo.toml', 'utf8'),
@@ -60,12 +66,12 @@ assert.match(workflow, /^\s{2}create-release:\s*\n\s+needs:\s*verify/m)
 assert.match(workflow, /build:\s*\n\s+needs:\s*\[verify, create-release\]/)
 // The matrix legs write to the release, so they need more than the read-only default.
 assert.match(workflow, /timeout-minutes:\s*90\n\s*#[^\n]*\n\s*permissions:\s*\n\s+contents:\s*write/)
-assert.match(workflow, /name:\s*Publish this platform's installer to the release/)
+assert.match(packaging, /name:\s*Publish this platform's installer to the release/)
 // Ordered before the updater metadata upload: a manifest entry must never point
 // at an installer that failed to reach the page.
 assert.ok(
-  workflow.indexOf("name: Publish this platform's installer to the release")
-    < workflow.indexOf('name: Upload updater metadata'),
+  packaging.indexOf("name: Publish this platform's installer to the release")
+    < packaging.indexOf('name: Upload updater metadata'),
   'the installer must be published before the updater metadata is uploaded',
 )
 // macOS runners still ship bash 3.2, where `shopt -s globstar` is not merely
@@ -78,11 +84,11 @@ assert.ok(
 // Anchored to a line that STARTS with the command, for the same reason as the
 // sccache assertions above: release.yml carries a comment explaining why this is
 // banned, and that comment has to be allowed to name the thing it warns about.
-assert.doesNotMatch(workflow, /^\s*shopt\s+-s\b[^\n]*globstar/m)
-assert.match(workflow, /done < <\(find src-tauri\/target\/release\/bundle -type f/)
+assert.doesNotMatch(workflow + packaging, /^\s*shopt\s+-s\b[^\n]*globstar/m)
+assert.match(packaging, /done < <\(find "\$BAT_RELEASE_DIR\/bundle" -type f/)
 // A pipeline would run the loop body in a subshell and `published` would come
 // back 0 on every leg, turning a successful upload into "no installer found".
-assert.doesNotMatch(workflow, /find src-tauri\/target\/release\/bundle[^\n]*\|\s*while/)
+assert.doesNotMatch(packaging, /find [^\n]*\/bundle[^\n]*\|\s*while/)
 // The whole point: manifests still get written when part of the matrix failed.
 assert.match(workflow, /release:\s*\n\s+needs:\s*\[create-release, build\]\s*\n\s+if:\s*\$\{\{ always\(\) && needs\.create-release\.result == 'success' \}\}/)
 assert.match(workflow, /bat-server-publish:\s*\n(?:\s*#[^\n]*\n)*\s+needs:\s*\[create-release, bat-server-build\]/)
@@ -112,7 +118,7 @@ assert.match(workflow, /git clean -ffdx -e src-tauri\/target/)
 // 3. CARGO_INCREMENTAL is the payoff (196.9s -> 10.3-12.8s warm) and must stay
 //    self-hosted-only: on a hosted runner rust-cache strips incremental/ before
 //    saving, so generating it there is pure cost.
-assert.match(workflow, /if:\s*env\.BUILD_MATRIX_ENTRY == 'true' && runner\.environment == 'self-hosted'\n\s+shell:\s*bash\n\s+run:\s*echo "CARGO_INCREMENTAL=1" >> "\$GITHUB_ENV"/)
+assert.match(workflow, /if:\s*runner\.environment == 'self-hosted'\n\s+shell:\s*bash\n\s+run:\s*echo "CARGO_INCREMENTAL=1" >> "\$GITHUB_ENV"/)
 // 4. No cache step may run on a self-hosted runner. Restoring is redundant there,
 //    but SAVING would push 600-735 MB per leg into a 10 GB repo quota that is
 //    already at the cap, evicting the macOS/Linux target dirs that keep those
@@ -121,10 +127,62 @@ assert.match(workflow, /if:\s*env\.BUILD_MATRIX_ENTRY == 'true' && runner\.envir
 for (const step of ['Cache Cargo registry base', 'Cache Rust build outputs', 'Cache Tauri bundle tools']) {
   assert.match(
     workflow,
-    new RegExp(`name: ${step}\\n\\s+if: env\\.BUILD_MATRIX_ENTRY == 'true' && runner\\.environment == 'github-hosted'`),
+    new RegExp(`name: ${step}\\n\\s+if: runner\\.environment == 'github-hosted'`),
     `${step} must be gated to hosted runners so it cannot evict the other legs' caches`,
   )
 }
+
+const matrix = options => desktopMatrix({ shared: true, cross: true, ...options }).include
+const artifacts = rows => rows.flatMap(row => [row.artifact, row.paired].filter(Boolean)).sort()
+const preview = [
+  'release-win-all-in-one', 'release-win-lightweight',
+  'release-mac-arm64-all-in-one', 'release-mac-arm64-lightweight',
+  'release-linux-arm64', 'release-linux-arm64-lightweight',
+].sort()
+const stable = [...preview, 'release-mac-x64', 'release-mac-x64-lightweight', 'release-linux'].sort()
+for (const shared of [false, true]) {
+  for (const pre of [false, true]) {
+    const rows = matrix({ preview: pre, shared })
+    const expected = pre ? preview : stable
+    assert.deepEqual(artifacts(rows), expected)
+    assert.equal(rows.length, shared ? (pre ? 3 : 5) : expected.length)
+    assert.deepEqual(artifacts(matrix({ preview: pre, shared, macOnly: true })),
+      expected.filter(name => name.startsWith('release-mac-')))
+  }
+}
+const intel = matrix().find(row => row.artifact === 'release-mac-x64')
+assert.equal(intel.os, 'macos-15')
+assert.equal(intel.release_dir, 'src-tauri/target/x86_64-apple-darwin/release')
+const native = matrix({ cross: false }).find(row => row.artifact === intel.artifact)
+assert.equal(native.os, 'macos-15-intel')
+assert.equal(native.target, '')
+assert.equal(native.release_dir, 'src-tauri/target/release')
+assert.deepEqual(matrix({ warm: true }).map(row => row.release_dir),
+  [intel.release_dir, 'src-tauri/target/release'])
+for (const row of matrix({ warm: true })) {
+  assert.ok(matrix().some(r => r.platform === row.platform && r.arch === row.arch &&
+    r.target === row.target && r.os === row.os && !preview.includes(r.artifact)))
+}
+for (const yaml of [warming, workflow]) {
+  assert.doesNotMatch(yaml, /^\s+cache:.*pnpm/m)
+  assert.match(yaml, /shared-key: release-\$\{\{ matrix.platform \}\}-\$\{\{ matrix.arch \}\}/)
+  assert.match(yaml, /key: base-\$\{\{ steps.rust-base-cache-key.outputs.base \}\}/)
+  assert.match(yaml, /cache-directories: .bat-rust-cache/)
+}
+assert.match(warming, /if: steps.rust.outputs.cache-hit != 'true'\s+shell: bash/)
+assert.doesNotMatch(warming, /secrets\.|contents: write|tauri bundle|upload-artifact/)
+assert.match(workflow, /--no-bundle[\s\S]+bundle\.mjs --snapshot[\s\S]+id: lightweight[\s\S]+steps.lightweight.outcome == 'failure'/)
+assert.match(packaging, /updater-meta\/\$BAT_BUNDLE_MODE/)
+assert.deepEqual(installCpus('x64', 'x64', false), ['current'])
+assert.deepEqual(installCpus('arm64', 'x64', false), ['current', 'x64'])
+assert.deepEqual(installCpus('arm64', 'x64', true), ['x64'])
+assert.throws(() => installCpus('arm64', 'other', false))
+const mac = { shared: true, target: intel.target, bundles: intel.bundle }
+assert.deepEqual(tauriArgs({ ...mac, mode: 'lightweight' }), [
+  'exec', 'tauri', 'bundle', '--ci', '--bundles', 'dmg,app', '--target', intel.target, '--verbose',
+])
+assert.ok(tauriArgs({ ...mac, mode: 'all-in-one' }).includes('src-tauri/tauri.all-in-one.conf.json'))
+assert.equal(tauriArgs({ shared: false, bundles: 'nsis', mode: 'lightweight' })[2], 'build')
 
 const root = await mkdtemp(join(tmpdir(), 'bat-bundle-mode-test-'))
 try {
@@ -133,6 +191,35 @@ try {
   await prepareTauriBundleMode('all-in-one', { root })
   assert.equal(await readFile(marker, 'utf8'), 'all-in-one\n')
   await assert.rejects(prepareTauriBundleMode('unknown', { root }), /unsupported Tauri bundle mode/)
+
+  const cwd = process.cwd()
+  try {
+    process.chdir(root)
+    const manifest = '{"name":"fixture","pnpm":{"supportedArchitectures":{"cpu":["current","x64","arm64"]}}}'
+    await writeFile('package.json', manifest)
+    assert.throws(() => install('.', process.arch, (_, args) => {
+      assert.ok(args.includes('--frozen-lockfile'))
+      throw new Error('simulated install failure')
+    }), /simulated install failure/)
+    assert.equal(await readFile('package.json', 'utf8'), manifest)
+  } finally {
+    process.chdir(cwd)
+  }
+
+  const release = join(root, intel.release_dir)
+  const snapshot = join(root, 'compiled')
+  await mkdir(join(release, 'bundle'), { recursive: true })
+  await writeFile(join(release, 'bundle', 'stale.dmg'), 'stale')
+  for (const name of ['BetterAgentTerminal', 'bat-server']) await writeFile(join(release, name), name)
+  await sharedBinaries(release, snapshot, true, 'darwin')
+  await sharedBinaries(release, snapshot, false, 'darwin')
+  await writeFile(join(release, 'BetterAgentTerminal'), 'patched by first bundle')
+  await isolateBundle(release, join(root, 'staging'))
+  await sharedBinaries(release, snapshot, false, 'darwin')
+  await assert.rejects(readFile(join(release, 'bundle', 'stale.dmg')), { code: 'ENOENT' })
+  for (const name of ['BetterAgentTerminal', 'bat-server']) {
+    assert.equal(await readFile(join(release, name), 'utf8'), name)
+  }
 } finally {
   await rm(root, { recursive: true, force: true })
 }

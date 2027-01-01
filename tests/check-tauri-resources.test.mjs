@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 import { collectTauriResourceStats } from '../scripts/check-tauri-resources.mjs'
+import { extractNodeRuntime } from '../scripts/fetch-node-runtime.mjs'
 
 const root = join(tmpdir(), `bat-tauri-resources-${process.pid}`)
 await rm(root, { recursive: true, force: true })
@@ -45,6 +47,22 @@ try {
   const mergedStats = await collectTauriResourceStats(configPath, [extraConfigPath])
   assert.equal(mergedStats.entries.length, 3)
   assert.ok(mergedStats.entries.some((entry) => entry.target === 'one-copy.txt'))
+
+  // Exercise the tar implementation on the host without downloading Node.
+  for (const [name, exe, license] of [['unix', 'bin/node', 'LICENSE'], ['win', 'node.exe', 'LICENSE.txt']]) {
+    const archive = join(root, name + '.tar.gz')
+    const unpacked = join(root, name + '-runtime')
+    await mkdir(join(root, name, 'bin'), { recursive: true })
+    await writeFile(join(root, name, exe), 'binary')
+    await writeFile(join(root, name, license), 'license')
+    await writeFile(join(root, name, 'bin', 'npm'), 'unused')
+    execFileSync('tar', ['-czf', archive, '-C', root, name])
+    await extractNodeRuntime(archive, unpacked, name, exe)
+    assert.equal(await readFile(join(unpacked, exe), 'utf8'), 'binary')
+    assert.equal(await readFile(join(unpacked, 'LICENSE'), 'utf8'), 'license')
+    assert.deepEqual((await readdir(unpacked)).sort(), ['LICENSE', exe.split('/')[0]])
+    if (name === 'unix') assert.deepEqual(await readdir(join(unpacked, 'bin')), ['node'])
+  }
 
   console.log('check-tauri-resources: passed')
 } finally {

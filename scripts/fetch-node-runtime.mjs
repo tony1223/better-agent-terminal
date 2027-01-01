@@ -18,7 +18,7 @@
 // these locations in order. Re-running this script is idempotent — if the
 // target binary already exists it short-circuits.
 
-import { mkdir, rm, writeFile, access, readFile, readdir, stat, cp } from 'node:fs/promises'
+import { mkdir, rm, writeFile, access, readFile, rename } from 'node:fs/promises'
 import { createWriteStream } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -83,7 +83,7 @@ async function download(url, dest) {
   await pipeline(res.body, createWriteStream(dest))
 }
 
-async function extract(archivePath, destDir, ext) {
+export async function extractNodeRuntime(archivePath, destDir, root, exePath) {
   await mkdir(destDir, { recursive: true })
   // Windows 10+ ships bsdtar at System32\tar.exe which handles .zip natively;
   // we prefer that over PowerShell Expand-Archive (which has flaky path
@@ -92,25 +92,23 @@ async function extract(archivePath, destDir, ext) {
   const tarBin = process.platform === 'win32'
     ? 'C:\\Windows\\System32\\tar.exe'
     : 'tar'
-  const r = spawnSync(tarBin, ['-xf', archivePath, '-C', destDir], { stdio: 'inherit' })
-  if (r.status !== 0) throw new Error(`${tarBin} -xf failed for ${ext}`)
-}
-
-async function findExtractedRoot(parent) {
-  // Node archives extract to a single root dir like node-v24.18.0-win-x64/.
-  // Find it (the one non-archive entry under parent).
-  const entries = await readdir(parent)
-  for (const e of entries) {
-    const p = join(parent, e)
-    if ((await stat(p)).isDirectory()) return p
+  // Only unpack the two files we ship. Writing the entire npm tree is costly
+  // on Windows, where creating Unix npm symlinks can also fail.
+  const args = ['-xf', archivePath, '-C', destDir, '--strip-components=1']
+  const result = spawnSync(tarBin, [...args, `${root}/${exePath}`, `${root}/LICENSE`])
+  if (result.status !== 0) {
+    // Some distributions use LICENSE.txt. Never accept a partial extraction.
+    const retry = spawnSync(tarBin, [...args, `${root}/${exePath}`, `${root}/LICENSE.txt`])
+    if (retry.status !== 0) throw result.error || new Error(`${tarBin} -xf failed: ${result.stderr}`)
+    await rename(join(destDir, 'LICENSE.txt'), join(destDir, 'LICENSE'))
   }
-  throw new Error(`no extracted directory found under ${parent}`)
 }
 
 async function fetchOne(triple, version) {
   const spec = TARGETS[triple]
   if (!spec) throw new Error(`unknown target: ${triple} (known: ${Object.keys(TARGETS).join(', ')})`)
-  const archiveName = `node-${version}-${spec.nodePlat}-${spec.nodeArch}.${spec.ext}`
+  const root = `node-${version}-${spec.nodePlat}-${spec.nodeArch}`
+  const archiveName = `${root}.${spec.ext}`
   const url = `https://nodejs.org/dist/${version}/${archiveName}`
   const targetDir = join(runtimeRoot, triple)
   const targetExe = join(targetDir, spec.exePath)
@@ -122,31 +120,7 @@ async function fetchOne(triple, version) {
   const archivePath = join(work, archiveName)
   try {
     await download(url, archivePath)
-    await extract(archivePath, work, spec.ext)
-    const root = await findExtractedRoot(work)
-    await mkdir(targetDir, { recursive: true })
-    // We only need the node binary itself plus the LICENSE for redistribution.
-    // npm, corepack, docs, and headers blow the bundle up to ~150MB; pruning
-    // keeps the Tauri bundle around the 70MB mark per platform.
-    if (spec.exePath.includes('/')) {
-      // unix layout: <root>/bin/node — recreate the bin/ directory
-      const binSrc = join(root, 'bin', 'node')
-      const binDst = join(targetDir, 'bin', 'node')
-      await mkdir(dirname(binDst), { recursive: true })
-      await cp(binSrc, binDst)
-    } else {
-      // windows layout: <root>/node.exe at top level
-      await cp(join(root, 'node.exe'), join(targetDir, 'node.exe'))
-    }
-    // LICENSE for redistribution compliance.
-    const licenseCandidates = ['LICENSE', 'LICENSE.txt']
-    for (const name of licenseCandidates) {
-      const src = join(root, name)
-      if (await pathExists(src)) {
-        await cp(src, join(targetDir, 'LICENSE'))
-        break
-      }
-    }
+    await extractNodeRuntime(archivePath, targetDir, root, spec.exePath)
     if (!await pathExists(targetExe)) {
       throw new Error(`extracted but expected exe missing: ${targetExe}`)
     }

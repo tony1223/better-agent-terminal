@@ -33,6 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
       win_labels: ${{ steps.win-runner.outputs.labels }}
 
     steps:
@@ -53,24 +54,11 @@ jobs:
         if: env.RUN_RELEASE_VERIFICATION != 'true'
         run: echo "Skipping release verification. Re-run manually with run_verification=true to enable it."
 
-      # Decides which runner the two Windows legs land on. This lives in `verify`
-      # rather than a job of its own because verify is a ~5s no-op by default
-      # (every step above is gated on run_verification) and `build` already needs
-      # it — so the decision costs no extra queue time on the critical path.
+      # Decide where Windows runs in the existing verification job to avoid
+      # queuing an extra job on the critical path.
       #
-      # Windows *is* the critical path: 7.1 min on v3.1.53 against macOS's 4.6.
-      # Most of that gap is work a reused machine would not repeat — `Setup Rust`
-      # 39s (macOS: 8s), `Cache Rust build outputs` 25s (macOS: 8s), and ~130s of
-      # cargo. Keeping src-tauri/target between runs lets CARGO_INCREMENTAL do the
-      # rest: measured locally, our crate goes 196.9s -> 10.3-12.8s once the
-      # target dir is warm. That is the whole point of the self-hosted leg.
-      #
-      # One runner executes one job at a time, and a single runner made the two
-      # Windows legs (all-in-one and lightweight) sequential. That assumption did
-      # not hold: v3.2.14-pre.3 spent 583s + 228s and pre.4 891s + 509s back to
-      # back, so Windows finished 13.6 and 23.4 min in while every hosted leg was
-      # done inside 11. Register two runners with the same labels so the legs run
-      # in parallel again; each keeps its own warm target dir.
+      # Paired builds share one compilation and runner. Setting BAT_SHARED_BUILD
+      # to false restores the independent Windows jobs for two-runner setups.
       #
       # Opt in by setting the repo variable WIN_RUNNER_LABELS to a JSON array of
       # the runner's labels — ["self-hosted","Windows","X64","bat-win"] is what
@@ -165,6 +153,26 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
+      # Always use the helpers from the workflow revision. A macOS recovery
+      # can target an older tag that predates the new packaging scripts.
+      - &release-tools
+        name: Checkout release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .bat-ci
+          sparse-checkout: .github/actions/desktop
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Plan desktop builds
+        id: plan
+        env:
+          MACOS_ONLY: ${{ inputs.macos_only }}
+          BAT_MAC_X64_CROSS: ${{ vars.BAT_MAC_X64_CROSS }}
+          BAT_SHARED_BUILD: ${{ vars.BAT_SHARED_BUILD }}
+        run: node .bat-ci/.github/actions/desktop/plan.mjs
+
       - name: Setup pnpm
         if: env.RUN_RELEASE_VERIFICATION == 'true'
         uses: pnpm/action-setup@v4
@@ -176,16 +184,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'pnpm'
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            node-sidecar/pnpm-lock.yaml
 
       - name: Install dependencies
         if: env.RUN_RELEASE_VERIFICATION == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm install --frozen-lockfile --prefer-offline
+        run: node .bat-ci/.github/actions/desktop/install.mjs
 
       - name: Extract version from tag
         if: env.RUN_RELEASE_VERIFICATION == 'true'
@@ -251,132 +255,23 @@ jobs:
     needs: [verify, create-release]
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # os is inert for the win legs (runs-on below takes verify's decision
-          # instead), but it is kept in sync with that decision's pinned default
-          # so removing the indirection can never silently reintroduce
-          # windows-latest. See "Decide where the Windows legs run" for why.
-          - os: windows-2025
-            platform: win
-            arch: x64
-            artifact: release-win-all-in-one
-            release_exts: '.exe'
-            bundle: nsis
-            bundle_mode: all-in-one
-            asset_mode: all-in-one
-            prerelease: true
-          - os: windows-2025
-            platform: win
-            arch: x64
-            artifact: release-win-lightweight
-            release_exts: '.exe'
-            bundle: nsis
-            bundle_mode: lightweight
-            asset_mode: lightweight
-            prerelease: true
-          - os: macos-15-intel
-            platform: mac
-            arch: x64
-            artifact: release-mac-x64
-            release_exts: '.dmg'
-            bundle: dmg,app
-            bundle_mode: all-in-one
-            asset_mode: ''
-            prerelease: false
-          - os: macos-15-intel
-            platform: mac
-            arch: x64
-            artifact: release-mac-x64-lightweight
-            release_exts: '.dmg'
-            bundle: dmg,app
-            bundle_mode: lightweight
-            asset_mode: lightweight
-            prerelease: false
-          - os: macos-15
-            platform: mac
-            arch: arm64
-            artifact: release-mac-arm64-all-in-one
-            release_exts: '.dmg'
-            bundle: dmg,app
-            bundle_mode: all-in-one
-            asset_mode: all-in-one
-            prerelease: true
-          - os: macos-15
-            platform: mac
-            arch: arm64
-            artifact: release-mac-arm64-lightweight
-            release_exts: '.dmg'
-            bundle: dmg,app
-            bundle_mode: lightweight
-            asset_mode: lightweight
-            prerelease: true
-          - os: ubuntu-22.04
-            platform: linux
-            arch: x64
-            artifact: release-linux
-            release_exts: '.AppImage'
-            bundle: appimage
-            bundle_mode: all-in-one
-            asset_mode: ''
-            prerelease: false
-          # Linux arm64 AppImage (#113). The earlier "subprocess failed (exit code 2)"
-          # crash was caused by the Tauri bundle-tools cache leaking the x86_64
-          # linuxdeploy-plugin-appimage onto the aarch64 leg (now fixed by arch-scoping
-          # that cache key). With the root cause fixed, arm64 builds green (validated on
-          # v3.1.18-pre.2) and ships on BOTH stable and -pre tags like the other legs —
-          # so pre_only is false. (The pre_only gate stays as a one-line lever in case a
-          # future leg needs to be -pre-only while it is stabilized.)
-          - os: ubuntu-22.04-arm
-            platform: linux
-            arch: arm64
-            artifact: release-linux-arm64
-            release_exts: '.AppImage'
-            bundle: appimage
-            bundle_mode: all-in-one
-            asset_mode: ''
-            prerelease: true
-            pre_only: false
-          # Linux arm64 lightweight AppImage: same leg, no bundled runtimes —
-          # pairs with the in-app managed-runtime auto-install. Asset name gets
-          # the `.lightweight` suffix (BetterAgentTerminal-<ver>-arm64.lightweight.AppImage)
-          # and feeds the latest-<channel>-lightweight.json updater manifest, so
-          # a lightweight install only ever upgrades to a lightweight build.
-          - os: ubuntu-22.04-arm
-            platform: linux
-            arch: arm64
-            artifact: release-linux-arm64-lightweight
-            release_exts: '.AppImage'
-            bundle: appimage
-            bundle_mode: lightweight
-            asset_mode: lightweight
-            prerelease: true
-            pre_only: false
-
-    # Every non-Windows leg uses its matrix.os verbatim. The Windows legs take
-    # whatever `verify` decided — ["windows-2025"] unless a self-hosted runner
-    # is opted in and (when RUNNER_STATUS_TOKEN allows checking) actually online.
-    # verify's step always runs and always writes valid JSON, so fromJSON here
-    # never sees an empty or malformed value.
+      matrix: ${{ fromJSON(needs.verify.outputs.matrix) }}
     runs-on: ${{ matrix.platform == 'win' && fromJSON(needs.verify.outputs.win_labels) || matrix.os }}
     timeout-minutes: 90
     # Each leg publishes its own installer straight to the release page.
     permissions:
       contents: write
     env:
-      # pre_only legs (e.g. linux arm64) build ONLY on -pre tags and are skipped on
-      # stable tags, so an unstable leg can never block a stable release. All other
-      # legs follow the usual rule: build on stable tags, or on -pre tags when the leg
-      # opts in via prerelease: true.
-      BUILD_MATRIX_ENTRY: ${{ (!inputs.macos_only || matrix.platform == 'mac') && ((matrix.pre_only && contains(inputs.release_tag, '-pre')) || (!matrix.pre_only && (!contains(inputs.release_tag, '-pre') || matrix.prerelease))) }}
+      BAT_RELEASE_PLATFORM: ${{ matrix.platform }}
+      BAT_RELEASE_ARCH: ${{ matrix.arch }}
+      BAT_RELEASE_EXTS: ${{ matrix.release_exts }}
+      BAT_RUST_TARGET: ${{ matrix.target }}
+      BAT_RELEASE_DIR: ${{ matrix.release_dir }}
+      BAT_BUNDLES: ${{ matrix.bundle }}
+      BAT_SHARED_BUILD: ${{ matrix.paired != '' && 'true' || 'false' }}
 
     steps:
-      - name: Skip non-prerelease target
-        if: env.BUILD_MATRIX_ENTRY != 'true'
-        run: echo "Skipping ${{ matrix.artifact }} for prerelease tag ${RELEASE_TAG}"
-
       - name: Checkout code
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
@@ -395,7 +290,7 @@ jobs:
       # still wiped. `git clean` skips excluded directories rather than walking
       # them, so the 60k files in target/ cost nothing here.
       - name: Reset the reused workspace, keeping only the Rust target dir
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted'
         shell: bash
         run: |
           set -euo pipefail
@@ -429,32 +324,25 @@ jobs:
       # crowd the 10 GB repo cache quota. Skipping rust-cache on self-hosted also
       # means nothing is left to force CARGO_INCREMENTAL=0 behind our back.
       - name: Turn on incremental compilation for the reused target dir
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted'
         shell: bash
         run: echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
 
+      - *release-tools
+
       - name: Setup pnpm
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 10.33.2
 
-      # Hosted-only pnpm cache, for the same reason as the Rust caches below: a
-      # self-hosted runner keeps its pnpm store on disk between jobs, so restoring
-      # it from GHA is redundant and saving it back cost ~180s per Windows leg in
-      # Post Setup Node.js (v3.2.14-pre.2).
+      # Preserve GHA space for compiled crates. The multi-arch pnpm stores
+      # consumed ~3.7 GiB across the matrix in addition to our runtime caches.
       - name: Setup Node.js
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            node-sidecar/pnpm-lock.yaml
 
       - name: Setup Rust
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       # NOTE: do not reintroduce sccache here. Measured on v3.1.53, all 11 build
@@ -470,7 +358,6 @@ jobs:
       # Losing one costs a full dependency rebuild — which is why release runs
       # have swung between 9 and 34 minutes for the same amount of work.
       - name: Ensure Rust shims are first on PATH
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         shell: bash
         run: |
           RUST_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -484,8 +371,12 @@ jobs:
           command -v cargo
           "$RUST_BIN/cargo" --version
 
+      - name: Install Intel Mac target
+        if: matrix.target != ''
+        run: rustup target add "$BAT_RUST_TARGET"
+
       - name: Install Linux Tauri dependencies
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'linux'
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           # The lean ubuntu-*-arm hosted runner image does NOT preinstall the
@@ -512,7 +403,7 @@ jobs:
           fi
 
       - name: Configure Linux AppImage tooling
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'linux'
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           # Tauri shells out to linuxdeploy AppImages. GitHub runners can be
@@ -523,7 +414,6 @@ jobs:
           dpkg-query -W libfuse2 libfuse2t64 2>/dev/null || true
 
       - name: Compute Rust base cache key
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         id: rust-base-cache-key
         run: node scripts/rust-base-cache-key.mjs
 
@@ -545,7 +435,7 @@ jobs:
       # They are also content-keyed downloads, which is what makes reusing them
       # safe at all — persisting them locally instead would skip that check.
       - name: Cache Cargo registry base
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -558,7 +448,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-cargo-registry-base-
 
       - name: Cache Tauri bundle tools
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         continue-on-error: true
         uses: actions/cache@v4
         with:
@@ -578,12 +468,12 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-tauri-tools-
 
       - name: Compute Tauri resource cache keys
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.bundle_mode == 'all-in-one'
+        if: matrix.bundle_mode == 'all-in-one'
         id: tauri-resource-cache-keys
         run: node scripts/tauri-resource-cache-keys.mjs
 
       - name: Cache bundled Node runtime
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.bundle_mode == 'all-in-one'
+        if: matrix.bundle_mode == 'all-in-one'
         continue-on-error: true
         id: node-runtime-cache
         uses: actions/cache@v4
@@ -594,7 +484,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-node-runtime-
 
       - name: Cache sidecar native modules
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.bundle_mode == 'all-in-one'
+        if: matrix.bundle_mode == 'all-in-one'
         continue-on-error: true
         id: sidecar-native-modules-cache
         uses: actions/cache@v4
@@ -605,7 +495,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-sidecar-native-modules-
 
       - name: Cache prepared Codex runtime
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.bundle_mode == 'all-in-one'
+        if: matrix.bundle_mode == 'all-in-one'
         continue-on-error: true
         id: codex-runtime-cache
         uses: actions/cache@v4
@@ -616,25 +506,22 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-codex-runtime-
 
       - name: Install dependencies
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm install --frozen-lockfile --prefer-offline
+        run: node .bat-ci/.github/actions/desktop/install.mjs
 
       - name: Extract version from tag
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         id: version
         shell: bash
         run: echo "VERSION=${RELEASE_TAG}" >> $GITHUB_OUTPUT
 
       - name: Update version metadata
-        if: env.BUILD_MATRIX_ENTRY == 'true'
         env:
           VERSION: ${{ steps.version.outputs.VERSION }}
         run: pnpm run update:release-version
 
       - name: Verify macOS signing secrets
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'mac'
+        if: matrix.platform == 'mac'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE || secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -649,7 +536,7 @@ jobs:
           test -n "$APPLE_TEAM_ID" || (echo "Missing APPLE_TEAM_ID secret" && exit 1)
 
       - name: Verify Apple notarization credentials
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'mac' && env.RUN_RELEASE_VERIFICATION == 'true'
+        if: matrix.platform == 'mac' && env.RUN_RELEASE_VERIFICATION == 'true'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -658,34 +545,20 @@ jobs:
           echo "Testing notarytool credentials..."
           xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" 2>&1 || true
 
-      - name: Prepare Tauri bundle resources
-        if: env.BUILD_MATRIX_ENTRY == 'true'
+      - name: Prepare shared desktop resources
         shell: bash
         run: |
-          node scripts/prepare-tauri-bundle-mode.mjs --mode=${{ matrix.bundle_mode }}
-          if [[ "${{ matrix.bundle_mode }}" == "lightweight" ]]; then
-            pnpm run prepare:tauri-bundle:ci:lightweight
-            pnpm run verify:tauri-preview-readiness:lightweight
-          else
-            node scripts/fetch-node-runtime.mjs
-            pnpm --dir node-sidecar install --frozen-lockfile --prefer-offline
-            pnpm run build:tauri-sidecar
-            if [[ "${{ steps.sidecar-native-modules-cache.outputs.cache-hit }}" == "true" ]]; then
-              echo "Prepared sidecar native modules restored from cache."
-            else
-              pnpm run prune:tauri-sidecar
-              pnpm run prepare:tauri-sidecar-node-modules
-            fi
-            if [[ "${{ steps.codex-runtime-cache.outputs.cache-hit }}" == "true" ]]; then
-              echo "Prepared Codex runtime restored from cache."
-            else
-              pnpm run prepare:tauri-codex-runtime
-            fi
-            pnpm run verify:tauri-preview-readiness:all-in-one
+          set -euo pipefail
+          if [ "$BAT_SHARED_BUILD" = true ] || [ "${{ matrix.bundle_mode }}" = lightweight ]; then
+            pnpm run sync:runtime-catalog
           fi
+          node .bat-ci/.github/actions/desktop/install.mjs node-sidecar
+          pnpm run build:tauri-sidecar
+          node scripts/prepare-tauri-bundle-mode.mjs --mode=lightweight
+          pnpm run verify:tauri-preview-readiness:lightweight
 
       - name: Compute stable Rust crate cache key
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         run: node scripts/stable-rust-crates-cache.mjs prepare
 
       # Keep workspace rlibs as well as registry dependencies. The source key
@@ -693,7 +566,7 @@ jobs:
       # source files, so fresh checkout timestamps cannot force a stable rebuild.
       # Failure caches cannot carry a successful build's source verification.
       - name: Cache Rust build outputs
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         continue-on-error: true
         uses: Swatinem/rust-cache@v2
         with:
@@ -712,39 +585,63 @@ jobs:
           cache-directories: .bat-rust-cache
 
       - name: Restore stable Rust crate timestamps
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         run: node scripts/stable-rust-crates-cache.mjs restore
 
+      - name: Compile both desktop binaries once
+        if: matrix.paired != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$BAT_RUST_TARGET" ]; then
+            pnpm exec tauri build --ci --no-bundle --target "$BAT_RUST_TARGET"
+          else
+            pnpm exec tauri build --ci --no-bundle
+          fi
+          node .bat-ci/.github/actions/desktop/bundle.mjs --snapshot
+
+      # Each mode publishes immediately. A lightweight bundler/upload error
+      # must not prevent the full installer from reaching the release.
+      - name: Package paired lightweight installer
+        id: lightweight
+        if: matrix.paired != ''
+        continue-on-error: true
+        uses: ./.bat-ci/.github/actions/desktop
+        env:
+          BAT_ARTIFACT: ${{ matrix.paired }}
+          BAT_BUNDLE_MODE: lightweight
+        with: &signing
+          apple-certificate: ${{ matrix.platform == 'mac' && (secrets.APPLE_CERTIFICATE || secrets.APPLE_CERTIFICATE_P12) || '' }}
+          apple-certificate-password: ${{ matrix.platform == 'mac' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          apple-id: ${{ matrix.platform == 'mac' && secrets.APPLE_ID || '' }}
+          apple-password: ${{ matrix.platform == 'mac' && (secrets.APPLE_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD) || '' }}
+          apple-team-id: ${{ matrix.platform == 'mac' && secrets.APPLE_TEAM_ID || '' }}
+          apple-identity: ${{ matrix.platform == 'mac' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          apple-provider: ${{ matrix.platform == 'mac' && secrets.APPLE_PROVIDER_SHORT_NAME || '' }}
+          updater-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          updater-password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Prepare native resources for the target CPU
+        if: matrix.bundle_mode == 'all-in-one'
+        env:
+          SIDECAR_HIT: ${{ steps.sidecar-native-modules-cache.outputs.cache-hit }}
+          CODEX_HIT: ${{ steps.codex-runtime-cache.outputs.cache-hit }}
+        run: node .bat-ci/.github/actions/desktop/resources.mjs
+
       - name: Sign macOS resource binaries
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'mac' && matrix.bundle_mode == 'all-in-one'
+        if: matrix.platform == 'mac' && matrix.bundle_mode == 'all-in-one'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE || secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: bash scripts/sign-macos-resource-binaries.sh
 
-      - name: Build Linux Tauri release bundle
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'linux'
+      - name: Package primary installer
+        uses: ./.bat-ci/.github/actions/desktop
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE || secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_PROVIDER_SHORT_NAME: ${{ secrets.APPLE_PROVIDER_SHORT_NAME }}
-          # Sign the updater artifacts (.AppImage.sig) with the minisign key.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-          NO_STRIP: "true"
-          # On arm64 the linuxdeploy gtk plugin has been failing with a generic
-          # "subprocess failed (exit code 2)". The plugin is a bash script that turns
-          # on `set -x` when DEBUG is set, so this surfaces the exact failing
-          # subprocess inline in the build log. Harmless on the x64 leg, but scoped
-          # to arm64 to keep stable x64 logs clean.
-          DEBUG: ${{ matrix.arch == 'arm64' && '1' || '' }}
-        run: node scripts/tauri-build-mode.mjs --mode ${{ matrix.bundle_mode }} --bundles ${{ matrix.bundle }} --verbose
+          BAT_ARTIFACT: ${{ matrix.artifact }}
+          BAT_BUNDLE_MODE: ${{ matrix.bundle_mode }}
+        with: *signing
 
       - name: Diagnose arm64 AppImage failure
         if: ${{ failure() && matrix.platform == 'linux' && matrix.arch == 'arm64' }}
@@ -778,149 +675,13 @@ jobs:
           [ -n "$BIN" ] && ldd "$BIN" 2>&1 | grep -i 'not found' || echo "(no missing libs / binary not found)"
           exit 0
 
-      - name: Build Tauri release bundle
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform != 'linux'
-        env:
-          # This step covers mac AND win (platform != linux), but only mac can use
-          # an Apple credential — nothing in a Windows build codesigns or notarizes
-          # with Apple, and scripts/tauri-build-mode.mjs reads none of these (the
-          # consumer is Tauri's macOS bundler/notarizer). So gate them per-platform
-          # instead of handing all seven to a leg that cannot use them.
-          #
-          # This is what keeps a self-hosted Windows runner cheap to trust: the
-          # only secrets that reach it are the ones it genuinely needs.
-          APPLE_CERTIFICATE: ${{ matrix.platform == 'mac' && (secrets.APPLE_CERTIFICATE || secrets.APPLE_CERTIFICATE_P12) || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.platform == 'mac' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_ID: ${{ matrix.platform == 'mac' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ matrix.platform == 'mac' && (secrets.APPLE_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD) || '' }}
-          APPLE_TEAM_ID: ${{ matrix.platform == 'mac' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'mac' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_PROVIDER_SHORT_NAME: ${{ matrix.platform == 'mac' && secrets.APPLE_PROVIDER_SHORT_NAME || '' }}
-          # Both platforms genuinely need this one: it signs the updater artifacts
-          # (.app.tar.gz.sig on mac, -setup.exe.sig on win) with the minisign key
-          # matching the pubkey in tauri.conf.json.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          if [ "${{ matrix.platform }}" = "mac" ]; then
-            # Finder/disk-image attachment can fail transiently on hosted macOS.
-            # Keep verbose bundler diagnostics and retry once on the same build.
-            for attempt in 1 2; do
-              if node scripts/tauri-build-mode.mjs --mode ${{ matrix.bundle_mode }} --bundles ${{ matrix.bundle }} --verbose; then
-                exit 0
-              fi
-              if [ "$attempt" = "1" ]; then sleep 10; fi
-            done
-            exit 1
-          fi
-          node scripts/tauri-build-mode.mjs --mode ${{ matrix.bundle_mode }} --bundles ${{ matrix.bundle }}
-
       - name: Record built stable Rust crates
-        if: env.BUILD_MATRIX_ENTRY == 'true' && runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted'
         run: node scripts/stable-rust-crates-cache.mjs record
 
-      - name: Normalize release asset names
-        if: env.BUILD_MATRIX_ENTRY == 'true'
-        env:
-          BAT_RELEASE_PLATFORM: ${{ matrix.platform }}
-          BAT_RELEASE_ARCH: ${{ matrix.arch }}
-          BAT_RELEASE_BUNDLE_MODE: ${{ matrix.asset_mode }}
-          VERSION: ${{ steps.version.outputs.VERSION }}
-        run: node scripts/normalize-release-asset-names.mjs src-tauri/target/release/bundle
-
-      - name: Stage updater artifacts
-        if: env.BUILD_MATRIX_ENTRY == 'true'
-        env:
-          BAT_RELEASE_PLATFORM: ${{ matrix.platform }}
-          BAT_RELEASE_ARCH: ${{ matrix.arch }}
-          BAT_BUNDLE_MODE: ${{ matrix.bundle_mode }}
-          BAT_RELEASE_BUNDLE_MODE: ${{ matrix.asset_mode }}
-          VERSION: ${{ steps.version.outputs.VERSION }}
-        run: node scripts/stage-updater-artifacts.mjs src-tauri/target/release/bundle updater-meta
-
-      - name: Smoke test Windows release binary
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'win' && env.RUN_RELEASE_VERIFICATION == 'true'
-        run: pnpm run test:tauri-launch
-
-      - name: Verify Tauri release asset sizes
-        if: env.BUILD_MATRIX_ENTRY == 'true' && env.RUN_RELEASE_VERIFICATION == 'true'
-        env:
-          BAT_RELEASE_PLATFORM: ${{ matrix.platform }}
-          BAT_RELEASE_EXTS: ${{ matrix.release_exts }}
-        run: node scripts/verify-release-asset-sizes.js src-tauri/target/release/bundle
-
-      - name: Upload Windows artifact
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'win'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: |
-            src-tauri/target/release/bundle/**/*.exe
-
-      - name: Upload macOS artifact
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'mac'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: |
-            src-tauri/target/release/bundle/**/*.dmg
-            !src-tauri/target/release/bundle/**/rw.*.dmg
-
-      - name: Upload Linux artifact
-        if: env.BUILD_MATRIX_ENTRY == 'true' && matrix.platform == 'linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: |
-            src-tauri/target/release/bundle/**/*.AppImage
-
-      # Deliberately ahead of the updater metadata upload. If publishing the
-      # installer fails, this step fails and the metadata never ships either —
-      # which is what we want, because a manifest entry pointing at an asset
-      # that is not on the release page would hand every client a 404.
-      - name: Publish this platform's installer to the release
-        if: env.BUILD_MATRIX_ENTRY == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          # `find`, not a `**` glob. macOS runners still ship bash 3.2, where
-          # `shopt -s globstar` is not merely unsupported but fatal under `set -e`:
-          # "shopt: globstar: invalid shell option name", exit 1. It killed both
-          # mac arm64 legs of v3.1.54-pre.2 after they had already built, and it is
-          # invisible on Linux and Windows whose bash is 4.4+. The other `**`
-          # patterns in this file are upload-artifact `path:` inputs, globbed by
-          # @actions/glob rather than by a shell, so they are unaffected.
-          #
-          # `< <(find ...)` rather than `find ... | while`: a pipeline would run the
-          # loop in a subshell and `published` would come back 0 every time.
-          # bundle_dmg.sh leaves an `rw.*.dmg` scratch image next to the real one.
-          published=0
-          while IFS= read -r asset; do
-            echo "uploading $(basename "$asset")"
-            node scripts/upload-release-asset.mjs "$RELEASE_TAG" "$asset"
-            published=$((published + 1))
-          done < <(find src-tauri/target/release/bundle -type f \
-                     \( -name '*.dmg' -o -name '*.exe' -o -name '*.AppImage' \) \
-                     ! -name 'rw.*.dmg' | sort)
-          if [ "$published" -eq 0 ]; then
-            echo "::error::no installer found to publish for ${{ matrix.artifact }}"
-            exit 1
-          fi
-
-      - name: Upload updater metadata
-        if: env.BUILD_MATRIX_ENTRY == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: updater-meta-${{ matrix.artifact }}
-          # The whole dir: updater-meta.json plus, for mac/linux, the separate
-          # *.tar.gz updater bundle copied alongside it. generate-update-manifest
-          # republishes those tarballs to the pinned `manifests` release.
-          path: updater-meta
-          if-no-files-found: error
+      - name: Report a failed paired installer
+        if: steps.lightweight.outcome == 'failure'
+        run: exit 1
 
   # Runs once the matrix has settled, whatever the outcome. The installers are
   # already on the release page — each leg put its own there — so this only has
@@ -1262,6 +1023,7 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
+      - *release-tools
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -1271,10 +1033,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'pnpm'
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            node-sidecar/pnpm-lock.yaml
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -1300,7 +1058,7 @@ jobs:
           sudo apt-get install -y musl-tools
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --prefer-offline
+        run: node .bat-ci/.github/actions/desktop/install.mjs
 
       - name: Update version metadata
         run: pnpm run update:release-version
@@ -1308,7 +1066,7 @@ jobs:
       - name: Prepare bundle resources (${{ matrix.bundle_target }}, all-in-one)
         run: |
           node scripts/fetch-node-runtime.mjs --target=${{ matrix.bundle_target }}
-          pnpm --dir node-sidecar install --frozen-lockfile --prefer-offline
+          node .bat-ci/.github/actions/desktop/install.mjs node-sidecar
           pnpm run build:tauri-sidecar
           pnpm run prune:tauri-sidecar
           pnpm run prepare:tauri-sidecar-node-modules

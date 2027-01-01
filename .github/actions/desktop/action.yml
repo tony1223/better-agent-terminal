@@ -1,0 +1,97 @@
+name: Package and publish one desktop mode
+description: Keep installer uploads and signed updater metadata independent per mode
+inputs:
+  apple-certificate:
+    description: macOS signing certificate
+  apple-certificate-password:
+    description: macOS certificate password
+  apple-id:
+    description: Notarization Apple ID
+  apple-password:
+    description: Notarization password
+  apple-team-id:
+    description: Apple team
+  apple-identity:
+    description: Signing identity
+  apple-provider:
+    description: Notarization provider
+  updater-key:
+    description: Updater signing key
+    required: true
+  updater-password:
+    description: Updater signing password
+runs:
+  using: composite
+  steps:
+    - name: Bundle and sign
+      shell: bash
+      env:
+        APPLE_CERTIFICATE: ${{ inputs.apple-certificate }}
+        APPLE_CERTIFICATE_PASSWORD: ${{ inputs.apple-certificate-password }}
+        APPLE_ID: ${{ inputs.apple-id }}
+        APPLE_PASSWORD: ${{ inputs.apple-password }}
+        APPLE_TEAM_ID: ${{ inputs.apple-team-id }}
+        APPLE_SIGNING_IDENTITY: ${{ inputs.apple-identity }}
+        APPLE_PROVIDER_SHORT_NAME: ${{ inputs.apple-provider }}
+        TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.updater-key }}
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ inputs.updater-password }}
+        DEBUG: ${{ env.BAT_RELEASE_PLATFORM == 'linux' && env.BAT_RELEASE_ARCH == 'arm64' && '1' || '' }}
+      run: node "$GITHUB_ACTION_PATH/bundle.mjs"
+
+    - name: Verify macOS application contents and architecture
+      if: runner.os == 'macOS'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check-macos.sh"
+
+    - name: Smoke test Windows release binary
+      if: runner.os == 'Windows' && env.RUN_RELEASE_VERIFICATION == 'true'
+      shell: bash
+      run: pnpm run test:tauri-launch
+
+    - name: Normalize release asset names and stage updater artifacts
+      shell: bash
+      env:
+        VERSION: ${{ env.RELEASE_TAG }}
+        BAT_RELEASE_BUNDLE_MODE: ${{ env.BAT_BUNDLE_MODE }}
+      run: |
+        set -euo pipefail
+        node scripts/normalize-release-asset-names.mjs "$BAT_RELEASE_DIR/bundle"
+        node scripts/stage-updater-artifacts.mjs "$BAT_RELEASE_DIR/bundle" "updater-meta/$BAT_BUNDLE_MODE"
+        if [ "$RUN_RELEASE_VERIFICATION" = "true" ]; then
+          node scripts/verify-release-asset-sizes.js "$BAT_RELEASE_DIR/bundle"
+        fi
+
+    - name: Upload installer artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.BAT_ARTIFACT }}
+        path: |
+          ${{ env.BAT_RELEASE_DIR }}/bundle/**/*${{ env.BAT_RELEASE_EXTS }}
+          !${{ env.BAT_RELEASE_DIR }}/bundle/**/rw.*.dmg
+        if-no-files-found: error
+
+    # Bash 3.2 on macOS has no globstar. Only publish the normalized installer
+    # for this mode, and withhold its manifest entry if the upload failed.
+    - name: Publish this platform's installer to the release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        installers=()
+        while IFS= read -r asset; do
+          installers+=("$asset")
+        done < <(find "$BAT_RELEASE_DIR/bundle" -type f -name "BetterAgentTerminal*$BAT_RELEASE_EXTS")
+        if [ "${#installers[@]}" -ne 1 ]; then
+          echo "::error::Expected one installer for $BAT_ARTIFACT"
+          exit 1
+        fi
+        node scripts/upload-release-asset.mjs "$RELEASE_TAG" "${installers[0]}"
+
+    - name: Upload updater metadata
+      uses: actions/upload-artifact@v4
+      with:
+        name: updater-meta-${{ env.BAT_ARTIFACT }}
+        path: updater-meta/${{ env.BAT_BUNDLE_MODE }}
+        if-no-files-found: error
