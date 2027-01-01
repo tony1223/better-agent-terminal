@@ -142,7 +142,19 @@ async function main() {
   )
   assert.match(source, /if \(message.kind !== 'steer'\) \{\s*streamingThinkingStore\.reset\(''\)\s*streamingTextStore\.reset\(''\)/)
   assert.ok(source.includes('if (m.persistent) disableAutoContinue()'))
-  assert.ok(/if \(persistent && isStreaming\) \{\s+await steerTurn\(\)/.test(source))
+  assert.match(
+    source,
+    /const steerWhileRunning = isCodexSession && isStreaming && !isInterrupted\s/,
+    'Enter should steer any running Codex turn, including ordinary turns and turns awaiting an ID',
+  )
+  const submit = source.slice(source.indexOf('const handleSend ='), source.indexOf('const handleInterrupt ='))
+  const steerAt = submit.indexOf('if (steerWhileRunning)')
+  assert.ok(submit.indexOf("trimmed === '/abort'") >= 0 && submit.indexOf("trimmed === '/abort'") < steerAt)
+  assert.ok(steerAt >= 0 && steerAt < submit.indexOf('const imageDataUrls ='))
+  assert.match(submit.slice(steerAt), /^if \(steerWhileRunning\) \{\s+await steerTurn\(\)\s+return\s+\}/,
+    'A failed steer must not fall through to the send path that replaces the turn')
+  assert.ok(submit.includes('if (!steerWhileRunning && autoContinueRef.current.enabled)'),
+    'Adding instructions must not reset the current auto-continue budget')
   assert.ok(source.includes("op: 'steer', expectedTurnId: activeTurnId"))
   assert.ok(
     source.includes("if (reply?.turnId !== activeTurnId)"),

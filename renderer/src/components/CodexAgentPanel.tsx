@@ -421,7 +421,8 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const [effortChangePending, setEffortChangePending] = useState(false)
   const [effortChangeError, setEffortChangeError] = useState('')
   const persistent = isCodexSession ? sessionMeta?.persistent : null
-  const activeTurnId = isCodexSession && isStreaming ? sessionMeta?.activeTurnId : null
+  const steerWhileRunning = isCodexSession && isStreaming && !isInterrupted
+  const activeTurnId = steerWhileRunning ? sessionMeta?.activeTurnId : null
   const [persistentModels, setPersistentModels] = useState<string[]>([])
   const [limitsDirty, setLimitsDirty] = useState(false)
   const [steering, setSteering] = useState(false)
@@ -1040,9 +1041,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const [interruptedTurn, setInterruptedTurn] = useState<{ at: number } | null>(null)
   const activeTurnRef = useRef(false)
   const streamingRef = useRef(false)
-  // The card is armed with a short delay: a barge-in (typing while the agent
-  // runs) interrupts the turn and immediately starts the next one, and the
-  // card must not flash in between. Streaming again cancels the pending card.
+  // Delay the card so it won't flash if a new turn starts right after a stop.
   const interruptedCardTimerRef = useRef<number | null>(null)
   useEffect(() => {
     activeTurnRef.current = isStreaming || isInterrupted
@@ -2770,6 +2769,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     const sendStart = performance.now()
     const trimmed = inputValueRef.current.trim()
     if (!trimmed && attachedImages.length === 0 && attachedFiles.length === 0) return
+    if (isCodexSession && (persistentPending.current || steerPending.current || effortChangePending)) return
     setUnseenFromId(null)
     const tag = `[Codex:${sessionId.slice(0, 8)}]`
     const debugSend = host.debug.isDebugMode === true
@@ -2787,7 +2787,6 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     inputDraftRef.current = ''
 
     if (isCodexSession) {
-      if (persistentPending.current || steerPending.current || effortChangePending) return
       setEffortChangeError('')
       const command = parsePersistentCommand(trimmed)
       if (command) {
@@ -2901,9 +2900,8 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       return
     }
 
-    // User manually sent a message — reset auto-continue counter so the
-    // budget refreshes for the new request chain.
-    if (autoContinueRef.current.enabled) {
+    // Steering stays in the same request chain and keeps its retry budget.
+    if (!steerWhileRunning && autoContinueRef.current.enabled) {
       clearPendingAutoContinue()
       autoContinueHandledTurnKeysRef.current.clear()
       autoContinueRef.current.used = 0
@@ -3176,7 +3174,9 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       return
     }
 
-    if (persistent && isStreaming) {
+    // A regular send replaces the running turn. Even without a turn ID, let
+    // steerTurn keep the draft and report the problem instead of replacing it.
+    if (steerWhileRunning) {
       await steerTurn()
       return
     }
@@ -3320,7 +3320,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }])
       }
     }
-  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, currentModel, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending, configurePersistent, steerTurn, persistent, limitsDirty, effortChangePending, t])
+  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, currentModel, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending, configurePersistent, steerWhileRunning, steerTurn, persistent, limitsDirty, effortChangePending, t])
 
   const handleInterrupt = useCallback(() => {
     if (!isStreaming) return
@@ -5678,8 +5678,8 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           onPaste={handlePaste}
           placeholder={isInterrupted
             ? 'Type to continue, Esc to stop...'
-            : isStreaming
-              ? persistent ? t('claude.persistent.steerPrompt') : 'Press Esc to pause, double-Esc to stop...'
+            : steerWhileRunning
+              ? activeTurnId ? t('claude.persistent.steerPrompt') : t('claude.persistent.noTurn')
               : isCodexSession
                 ? 'Type a message to Codex...'
                 : 'Type a message... (Enter to send, Shift+Tab to switch mode)'}
