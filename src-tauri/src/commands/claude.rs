@@ -4247,6 +4247,31 @@ pub async fn codex_account_info(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub async fn codex_turn_control(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, SidecarState>,
+    codex: State<'_, CodexAppServerState>,
+    session_id: String,
+    request: Value,
+) -> Result<Value, BridgeError> {
+    let ctx = HostContext::from_app(app.clone());
+    if let Some(result) = remote_invoke_for_window(
+        &ctx, &state, &window, "agent:codex-turn-control",
+        vec![json!(session_id), request.clone()], DEFAULT_TIMEOUT,
+    ).await {
+        return result;
+    }
+    ensure_local_agent_session_access(&app, &window, &session_id)?;
+    let codex = codex.inner().clone();
+    crate::async_rt::spawn_blocking(move || codex.turn_control(&ctx, &session_id, request))
+        .await
+        .map_err(|err| BridgeError { message: format!("Codex turn control failed: {err}") })?
+        .map_err(|message| BridgeError { message })
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub async fn codex_blue_models(
     app: AppHandle,
     window: WebviewWindow,

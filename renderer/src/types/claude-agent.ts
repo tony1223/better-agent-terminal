@@ -4,7 +4,7 @@ export interface ClaudeMessage {
   sessionId: string
   role: 'user' | 'assistant' | 'system'
   content: string
-  kind?: 'auto-continue' | 'stale-turn-warning'
+  kind?: 'auto-continue' | 'stale-turn-warning' | 'steer'
   autoContinue?: {
     used: number
     max: number

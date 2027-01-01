@@ -217,6 +217,7 @@ async function run() {
       if (cmd === 'claude_set_codex_sandbox_mode') return true as unknown as T
       if (cmd === 'claude_set_codex_approval_policy') return true as unknown as T
       if (cmd === 'claude_set_model') return true as unknown as T
+      if (cmd === 'codex_turn_control') return { turnId: 'turn-1' } as unknown as T
       if (cmd === 'claude_set_effort') return true as unknown as T
       if (cmd === 'claude_set_fast_mode') return { fastMode: true, supportsFastMode: true } as unknown as T
       if (cmd === 'claude_reset_session') return true as unknown as T
@@ -639,6 +640,8 @@ async function run() {
     assert.equal(await mod.host.claude.setCodexSandboxMode('s-1', 'workspace-write'), true)
     assert.equal(await mod.host.claude.setCodexApprovalPolicy('s-1', 'on-request'), true)
     assert.equal(await mod.host.claude.setModel('s-1', 'claude-opus-4-7'), true)
+    const steerRequest = { op: 'steer', expectedTurnId: 'turn-1', text: 'check the tests' } as const
+    assert.deepEqual(await mod.host.codex.turnControl('s-1', steerRequest), { turnId: 'turn-1' })
     assert.equal(await mod.host.claude.setEffort('s-1', 'high'), true)
     assert.deepEqual(await mod.host.claude.setFastMode('s-1', true), { fastMode: true, supportsFastMode: true })
     assert.equal(await mod.host.claude.resetSession('s-1'), true)
@@ -921,6 +924,7 @@ async function run() {
       { cmd: 'claude_set_codex_sandbox_mode', args: { sessionId: 's-1', mode: 'workspace-write' } },
       { cmd: 'claude_set_codex_approval_policy', args: { sessionId: 's-1', policy: 'on-request' } },
       { cmd: 'claude_set_model', args: { sessionId: 's-1', model: 'claude-opus-4-7', autoCompactWindow: undefined } },
+      { cmd: 'codex_turn_control', args: { sessionId: 's-1', request: steerRequest } },
       { cmd: 'claude_set_effort', args: { sessionId: 's-1', effort: 'high' } },
       { cmd: 'claude_set_fast_mode', args: { sessionId: 's-1', enabled: true } },
       { cmd: 'claude_reset_session', args: { sessionId: 's-1' } },

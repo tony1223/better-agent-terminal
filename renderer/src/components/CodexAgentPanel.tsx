@@ -29,6 +29,8 @@ import { useRemoteDropUpload } from '../utils/remote-drop-upload'
 import { RemoteUploadConfirmDialog } from './RemoteUploadConfirmDialog'
 import { getHostUsageSnapshot, rateLimitsFromHostUsage, subscribeHostUsage } from '../utils/claude-usage-cache'
 import { displayNameForClaudeSelection } from '../utils/claude-model-presets'
+import { CodexPersistentLimits } from './CodexPersistentLimits'
+import { parsePersistentCommand, supportsPersistent, type PersistentLimits } from '../utils/codex-persistent'
 import { refreshCodexBlueModels, useCodexBlueModels } from '../hooks/useCodexBlueModels'
 import { CODEX_MODELS, codexBlueSuffix, DEFAULT_CODEX_MODEL, codexModelValueForRow, groupCodexModelRows, splitCodexModelSelection, type CodexModelPickerRow } from '../utils/codex-models'
 import { codexAttachmentMode, prepareCodexAttachments } from '../utils/codex-attachments'
@@ -418,6 +420,30 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   })
   const [effortChangePending, setEffortChangePending] = useState(false)
   const [effortChangeError, setEffortChangeError] = useState('')
+  const persistent = isCodexSession ? sessionMeta?.persistent : null
+  const activeTurnId = isCodexSession && isStreaming ? sessionMeta?.activeTurnId : null
+  const [persistentModels, setPersistentModels] = useState<string[]>([])
+  const [limitsDirty, setLimitsDirty] = useState(false)
+  const [steering, setSteering] = useState(false)
+  const steerPending = useRef(false)
+  const persistentPending = useRef(false)
+  const canPersist = isCodexSession && supportsPersistent(currentModel, persistentModels)
+  useEffect(() => {
+    // The keyed limits form remounts when another client applies new caps.
+    setLimitsDirty(false)
+  }, [!!persistent, isStreaming, persistent?.limits.minutes, persistent?.limits.tokens])
+  useEffect(() => {
+    // The host clears sdkSessionId on account changes and assigns a new one
+    // when the replacement thread starts. No renderer-side account reset.
+    setPersistentModels([])
+    if (!isCodexSession || sessionMeta?.sdkSessionId === undefined) return
+    let cancelled = false
+    void host.codex.turnControl(sessionId, { op: 'capabilities' })
+      .then((result: { models?: string[] }) => {
+        if (!cancelled && Array.isArray(result?.models)) setPersistentModels(result.models)
+      }).catch(() => { /* Older hosts have no native Persistent support. */ })
+    return () => { cancelled = true }
+  }, [sessionId, isCodexSession, sessionMeta?.sdkSessionId, isRemoteConnected])
   const adoptHostSessionMeta = useCallback((meta: SessionMeta) => {
     workspaceStore.applyTerminalSessionMeta(sessionId, meta)
     if (Object.prototype.hasOwnProperty.call(meta, 'sdkSessionId')) setHasSdkSession(!!meta.sdkSessionId)
@@ -484,8 +510,12 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     if (showResumeList) void refreshResumeSessions()
   }, [showResumeList, refreshResumeSessions])
   const effortOptions = useMemo(
-    () => includeCurrentOption(isCodexSession ? availableEfforts : CLAUDE_EFFORT_MODES, effortLevel),
-    [availableEfforts, effortLevel, isCodexSession],
+    () => {
+      const normal = includeCurrentOption(isCodexSession ? availableEfforts : CLAUDE_EFFORT_MODES, effortLevel)
+        .filter(level => level !== 'persistent')
+      return (canPersist || persistent) ? [...normal, 'persistent'] : normal
+    },
+    [availableEfforts, effortLevel, isCodexSession, canPersist, !!persistent],
   )
   const codexSandboxModeOptions = useMemo(
     () => includeCurrentOption(availableCodexSandboxModes, codexSandboxMode),
@@ -719,6 +749,15 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       autoContinueTimerRef.current = null
     }
   }, [])
+  const disableAutoContinue = useCallback(() => {
+    clearPendingAutoContinue()
+    autoContinueRef.current.enabled = false
+    autoContinueRef.current.used = 0
+    autoContinueHandledTurnKeysRef.current.clear()
+  }, [clearPendingAutoContinue])
+  useEffect(() => {
+    if (persistent) disableAutoContinue()
+  }, [!!persistent, disableAutoContinue])
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -1339,7 +1378,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         // A live user echo means the host accepted a new Codex turn. This also
         // repairs running state against older remote hosts whose status metadata
         // predates the additive `isStreaming` field.
-        if (isCodexSession && message.role === 'user') setIsStreaming(true)
+        if (isCodexSession && message.role === 'user' && message.kind !== 'steer') setIsStreaming(true)
         // Route subagent messages to separate bucket
         if (message.parentToolUseId) {
           const bucket = subagentMessagesRef.current.get(message.parentToolUseId) || []
@@ -1353,7 +1392,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         // Deduplicate by id; for user messages also dedup by content+timestamp proximity
         // (the sender already adds the message locally, backend broadcasts it for other windows)
-        if (message.role === 'user' && !currentTurnMsgIdRef.current) {
+        if (message.role === 'user' && message.kind !== 'steer' && !currentTurnMsgIdRef.current) {
           currentTurnMsgIdRef.current = message.id
         }
         const prevThinking = streamingThinkingStore.peek()
@@ -1399,7 +1438,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           // received) solidify it by clearing its 'sending'/'failed' status,
           // instead of appending a duplicate. A plain skip (no status) preserves
           // the original local/multi-window behavior.
-          if (finalMsg.role === 'user') {
+          if (finalMsg.role === 'user' && finalMsg.kind !== 'steer') {
             const dupIdx = nextPrev.findIndex(m =>
               !isToolCall(m) && (m as ClaudeMessage).role === 'user' &&
               (m as ClaudeMessage).content === finalMsg.content &&
@@ -1431,8 +1470,10 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           if (alreadySeen) return nextPrev
           return [...nextPrev, finalMsg]
         })
-        streamingThinkingStore.reset('')
-        streamingTextStore.reset('')
+        if (message.kind !== 'steer') {
+          streamingThinkingStore.reset('')
+          streamingTextStore.reset('')
+        }
       }),
 
       api.onToolUse((sid: string, tool: unknown) => {
@@ -1539,7 +1580,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           }))
         }
         const ac = autoContinueRef.current
-        if (!ac.enabled) return
+        if (!ac.enabled || persistentPending.current) return
         // `/ac` continues successful/recoverable turns. `/sac` is deliberately
         // narrower and only retries the known cybersecurity-flag response.
         if (!shouldAutoContinueForTrigger(ac.trigger, payload)) return
@@ -1658,6 +1699,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         const m = meta as unknown as SessionMeta
         if (m.runtimeStatus === 'reloading') clearPendingAutoContinue()
+        if (m.persistent) disableAutoContinue()
         if (typeof m.isStreaming === 'boolean') {
           setIsStreaming(m.isStreaming)
         } else if (m.runtimeStatus) {
@@ -2453,11 +2495,22 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       if (!ok) return
     }
     setShowModelList(false)
-    setCurrentModel(modelValue)
+    if (persistent && isStreaming) {
+      setEffortChangeError(t('claude.persistent.wait'))
+      return
+    }
     setTimeout(() => textareaRef.current?.focus(), 0)
-    await host.claude.setModel(sessionId, modelValue, settingsStore.getSettings().autoCompactWindow)
-    workspaceStore.updateTerminalModel(sessionId, modelValue)
-  }, [sessionId, isCodexSession, isV2Session, currentModel, t])
+    try {
+      if (isCodexSession) await ensureSessionStarted()
+      const applied = await host.claude.setModel(sessionId, modelValue, settingsStore.getSettings().autoCompactWindow)
+      if (isCodexSession && applied !== true) throw new Error('The host declined this model change.')
+      setEffortChangeError('')
+      setCurrentModel(modelValue)
+      workspaceStore.updateTerminalModel(sessionId, modelValue)
+    } catch (error) {
+      setEffortChangeError(formatErrorMessage(error, 'Unable to change models.'))
+    }
+  }, [sessionId, isCodexSession, isV2Session, currentModel, t, persistent, isStreaming, ensureSessionStarted])
 
   const handleResumeSelect = useCallback(async (sdkSessionId: string, knownSession = false) => {
     host.debug.log(`[Codex:${sessionId.slice(0, 8)}] handleResumeSelect sdkSessionId=${sdkSessionId.slice(0, 8)}`)
@@ -2657,6 +2710,62 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     ensureSessionStarted: async () => { clearPendingAutoContinue(); await ensureSessionStarted() }, onFeedback: reloadFeedback,
   })
 
+  const configurePersistent = useCallback(async (limits: PersistentLimits | null) => {
+    if (persistentPending.current || effortChangePending) return false
+    if (isStreaming) {
+      setEffortChangeError(t('claude.persistent.wait'))
+      return false
+    }
+    persistentPending.current = true
+    if (limits) clearPendingAutoContinue()
+    setEffortChangePending(true)
+    setEffortChangeError('')
+    try {
+      await ensureSessionStarted()
+      const meta = await host.codex.turnControl(sessionId, {
+        op: 'configure', model: currentModel, limits,
+      }) as SessionMeta
+      if (!meta || !!meta.persistent !== !!limits) throw new Error('The host did not apply Persistent mode.')
+      if (limits) disableAutoContinue()
+      setSessionMeta(meta)
+      adoptHostSessionMeta(meta)
+      setLimitsDirty(false)
+      return true
+    } catch (error) {
+      setEffortChangeError(formatErrorMessage(error, 'Unable to configure Persistent on this host.'))
+      return false
+    } finally {
+      persistentPending.current = false
+      setEffortChangePending(false)
+    }
+  }, [currentModel, sessionId, ensureSessionStarted, isStreaming, effortChangePending, clearPendingAutoContinue, disableAutoContinue, adoptHostSessionMeta, t])
+
+  const steerTurn = useCallback(async () => {
+    if (steerPending.current) return
+    const draft = inputValueRef.current
+    const text = draft.trim().replace(/^\/steer(?:\s+|$)/, '')
+    if (!activeTurnId || !text || attachedImages.length || attachedFiles.length) {
+      setEffortChangeError(!activeTurnId ? t('claude.persistent.noTurn') : t('claude.persistent.textOnly'))
+      return
+    }
+    steerPending.current = true
+    setSteering(true)
+    setEffortChangeError('')
+    try {
+      const reply = await host.codex.turnControl(sessionId, { op: 'steer', expectedTurnId: activeTurnId, text })
+      if (reply?.turnId !== activeTurnId) throw new Error('The host did not acknowledge this instruction.')
+      if (inputValueRef.current === draft) {
+        clearInput()
+        setShowSlashMenu(false)
+      }
+    } catch (error) {
+      setEffortChangeError(formatErrorMessage(error, 'Could not steer the active turn.'))
+    } finally {
+      steerPending.current = false
+      setSteering(false)
+    }
+  }, [sessionId, activeTurnId, attachedImages.length, attachedFiles.length, clearInput, t])
+
   const handleSend = useCallback(async () => {
     const sendStart = performance.now()
     const trimmed = inputValueRef.current.trim()
@@ -2676,6 +2785,36 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     }
     inputHistoryIndexRef.current = -1
     inputDraftRef.current = ''
+
+    if (isCodexSession) {
+      if (persistentPending.current || steerPending.current || effortChangePending) return
+      setEffortChangeError('')
+      const command = parsePersistentCommand(trimmed)
+      if (command) {
+        if (command === 'invalid') {
+          setEffortChangeError('Use /persistent, /persistent on or /persistent off.')
+          return
+        }
+        const enable = command === 'on' || (command === 'toggle' && !persistent)
+        if (await configurePersistent(enable ? persistent?.limits ?? { minutes: 0, tokens: 0 } : null)) {
+          if (inputValueRef.current.trim() === trimmed) clearInput()
+          setShowSlashMenu(false)
+        }
+        return
+      }
+      if (/^\/steer(?:\s|$)/.test(trimmed)) {
+        await steerTurn()
+        return
+      }
+      if (persistent && /^\/(auto-continue|ac|sac)(?:\s|$)/.test(trimmed)) {
+        setEffortChangeError(t('claude.persistent.ac'))
+        return
+      }
+      if (persistent && limitsDirty && trimmed !== '/abort') {
+        setEffortChangeError(t('claude.persistent.dirty'))
+        return
+      }
+    }
 
     // Intercept /auto-continue, /ac, and /sac — toggle bounded retry mode.
     // Syntax:
@@ -3037,6 +3176,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       return
     }
 
+    if (persistent && isStreaming) {
+      await steerTurn()
+      return
+    }
+
     // Cache expiry warning: if enabled, last result had >150k tokens, and >1h has passed
     if (settingsStore.getSettings().cacheExpiryWarning && lastResultRef.current) {
       const { timestamp, totalInput } = lastResultRef.current
@@ -3129,7 +3273,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       setStreamingThinking('')
       setPendingPermission(null)
       setSessionMeta(prev => clearRuntimeStatusMeta(prev))
-      if (hasMedia && !inputValueRef.current.trim()) {
+      if ((hasMedia || persistent) && !inputValueRef.current.trim()) {
         setInputValue(trimmed)
         setAttachedFiles(prev => prev.length ? prev : attachedFiles)
         setAttachedImages(prev => prev.length ? prev : attachedImages)
@@ -3176,7 +3320,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }])
       }
     }
-  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, currentModel, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending])
+  }, [isRemoteConnected, isStreaming, isInterrupted, sessionId, currentModel, attachedImages, attachedFiles, clearInput, setInputValue, clearPendingAutoContinue, sendClaudeMessage, onRequestLogin, resetSubagentState, ensureSessionStarted, isCodexSession, isV2Session, reloadSession, reloadPending, configurePersistent, steerTurn, persistent, limitsDirty, effortChangePending, t])
 
   const handleInterrupt = useCallback(() => {
     if (!isStreaming) return
@@ -3312,6 +3456,8 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           { name: 'whoami', description: 'Show current account info', argumentHint: '' },
           { name: 'switch', description: 'Switch between registered accounts', argumentHint: '<number|email>' },
           { name: 'abort', description: 'Force stop current operation immediately', argumentHint: '' },
+          { name: 'persistent', description: t('claude.persistent.command'), argumentHint: '[on|off]' },
+          { name: 'steer', description: t('claude.persistent.steer'), argumentHint: '<instruction>' },
           { name: 'auto-continue', description: 'Auto-send after each completed turn', argumentHint: '[count] [prompt]' },
           { name: 'sac', description: 'Retry only after a cybersecurity flag', argumentHint: '[count] [prompt]' },
           { name: 'worker', description: 'Inspect or control worker processes', argumentHint: '<name|all> [status|start|stop|restart|reload|clear]' },
@@ -3335,7 +3481,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     }
     const all = [...builtIn, ...slashCommands]
     return q ? all.filter(c => c.name.toLowerCase().includes(q)) : all
-  }, [showSlashMenu, slashFilter, slashCommands, isCodexSession, isV2Session, allowFastMode])
+  }, [showSlashMenu, slashFilter, slashCommands, isCodexSession, isV2Session, allowFastMode, t])
 
   // Auto-resize textarea to fit content
   const autoResizeTextarea = useCallback(() => {
@@ -3360,7 +3506,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   }, [])
 
   const handleSlashSelect = useCallback((cmd: SlashCommandInfo) => {
-    setInputValue('/' + cmd.name + (cmd.name === 'bat-fast' ? ' ' : ''))
+    setInputValue('/' + cmd.name + (cmd.name === 'bat-fast' || cmd.name === 'steer' ? ' ' : ''))
     setShowSlashMenu(false)
     textareaRef.current?.focus()
   }, [setInputValue])
@@ -3382,7 +3528,12 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         e.key === 'Enter' && (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229)
       if (!enterDuringIME && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey))) {
         e.preventDefault()
-        handleSlashSelect(filteredSlashCommands[slashMenuIndex])
+        if (e.key === 'Enter' && inputValueRef.current === '/persistent') {
+          setShowSlashMenu(false)
+          void handleSend()
+        } else {
+          handleSlashSelect(filteredSlashCommands[slashMenuIndex])
+        }
         return
       }
       if (e.key === 'Escape') {
@@ -3390,6 +3541,13 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         setShowSlashMenu(false)
         return
       }
+    }
+    if (activeTurnId && e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+      !e.nativeEvent.isComposing && !isComposingRef.current && inputValueRef.current.trim() &&
+      !/^\/(?!steer\s)/.test(inputValueRef.current.trim())) {
+      e.preventDefault()
+      void steerTurn()
+      return
     }
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault()
@@ -3474,19 +3632,21 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       }
       handleSend()
     }
-  }, [handleSend, handlePermissionModeCycle, setInputValue, showSlashMenu, filteredSlashCommands, slashMenuIndex, handleSlashSelect, promptSuggestion, isStreaming, isInterrupted, sessionId])
+  }, [handleSend, activeTurnId, steerTurn, handlePermissionModeCycle, setInputValue, showSlashMenu, filteredSlashCommands, slashMenuIndex, handleSlashSelect, promptSuggestion, isStreaming, isInterrupted, sessionId])
 
   const handleModelCycle = useCallback(async () => {
-    if (availableModels.length === 0) return
+    if (availableModels.length === 0 || (persistent && isStreaming)) return
     const idx = availableModels.findIndex(m => m.value === currentModel)
     const next = availableModels[(idx + 1) % availableModels.length]
-    setCurrentModel(next.value)
-    await host.claude.setModel(sessionId, next.value, settingsStore.getSettings().autoCompactWindow)
-    workspaceStore.updateTerminalModel(sessionId, next.value)
-  }, [sessionId, currentModel, availableModels])
+    await handleModelSelect(next.value)
+  }, [currentModel, availableModels, persistent, isStreaming, handleModelSelect])
 
   const handleEffortChange = useCallback(async (e: React.ChangeEvent<HTMLSelectElement>) => {
     const next = e.target.value
+    if (next === 'persistent') {
+      await configurePersistent({ minutes: 0, tokens: 0 })
+      return
+    }
     setEffortChangePending(true)
     setEffortChangeError('')
     try {
@@ -3494,7 +3654,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       const applied = await host.claude.setEffort(sessionId, next)
       if (applied !== true) throw new Error('The host did not apply the reasoning effort change.')
       setEffortLevel(next)
-      setSessionMeta(previous => previous ? { ...previous, effort: next } : previous)
+      setSessionMeta(previous => previous ? { ...previous, effort: next, persistent: null } : previous)
       if (isCodexSession) {
         workspaceStore.updateTerminalAgentParams(sessionId, { effortLevel: next })
       }
@@ -3503,7 +3663,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     } finally {
       setEffortChangePending(false)
     }
-  }, [sessionId, isCodexSession, ensureSessionStarted])
+  }, [sessionId, isCodexSession, ensureSessionStarted, configurePersistent])
 
   const handleCodexSandboxModeChange = useCallback(async (e: React.ChangeEvent<HTMLSelectElement>) => {
     const next = e.target.value as CodexSandboxMode
@@ -5470,6 +5630,13 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         style={pendingPermission || pendingQuestion || showResumeList || showModelList ? { display: 'none' } : undefined}
       >
         {isStreaming && <AgentTurnStatus live={live} />}
+        {persistent && !isStreaming && (
+          <CodexPersistentLimits
+            key={JSON.stringify(persistent.limits)}
+            state={persistent} pending={effortChangePending}
+            onDirty={setLimitsDirty} onApply={configurePersistent}
+          />
+        )}
         {/* Prompt suggestion chip */}
         {promptSuggestion && !isStreaming && (
           <div className="claude-prompt-suggestion" onClick={() => {
@@ -5511,7 +5678,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           placeholder={isInterrupted
             ? 'Type to continue, Esc to stop...'
             : isStreaming
-              ? 'Press Esc to pause, double-Esc to stop...'
+              ? persistent ? t('claude.persistent.steerPrompt') : 'Press Esc to pause, double-Esc to stop...'
               : isCodexSession
                 ? 'Type a message to Codex...'
                 : 'Type a message... (Enter to send, Shift+Tab to switch mode)'}
@@ -5640,13 +5807,15 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             {(isCodexSession || !isV2Session) && (
               <select
                 className="claude-effort-select"
-                value={effortLevel}
+                value={persistent ? 'persistent' : effortLevel}
                 onChange={handleEffortChange}
-                disabled={effortChangePending}
+                disabled={effortChangePending || (!!persistent && isStreaming)}
                 title={t('claude.effortLevel')}
               >
                 {effortOptions.map(level => (
-                  <option key={level} value={level}>{level}</option>
+                  <option key={level} value={level} disabled={level === 'persistent' && isStreaming}>
+                    {level === 'persistent' ? '∞ Persistent' : level}
+                  </option>
                 ))}
               </select>
             )}
@@ -5675,6 +5844,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             >
               &#128206;
             </span>
+            {activeTurnId && (
+              <button type="button" className="codex-steer-btn" disabled={steering}
+                title={t('claude.persistent.steerTitle')}
+                onClick={() => void steerTurn()}>{steering ? t('claude.persistent.sending') : t('claude.persistent.steer')}</button>
+            )}
             {isStreaming ? (
               <button
                 className="claude-send-btn claude-stop-btn"
@@ -6204,7 +6378,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
             )
           },
           effort: () => {
-            const effort = sessionMeta?.effort || effortLevel
+            const effort = persistent ? '∞ Persistent' : sessionMeta?.effort || effortLevel
             if (!effort) return null
             return <span key="effort" className="claude-statusline-item" title={`effort: ${effort}`}>{effort}</span>
           },

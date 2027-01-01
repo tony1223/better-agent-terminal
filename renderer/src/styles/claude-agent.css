@@ -2146,6 +2146,31 @@ button.claude-session-reload:disabled:hover {
   background: transparent;
 }
 
+.codex-persistent-limits {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 5px 0;
+}
+.codex-persistent-limits strong, .codex-persistent-status .claude-turn-status-text {
+  color: var(--accent, #76baff);
+}
+.codex-persistent-limits input, .codex-persistent-limits button, .codex-steer-btn {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.codex-persistent-limits input { width: 9ch; }
+.codex-persistent-limits button, .codex-steer-btn { cursor: pointer; }
+.codex-steer-btn { font-size: 12px; }
+.codex-persistent-limits button:disabled, .codex-steer-btn:disabled { opacity: .5; cursor: default; }
+
 .claude-effort-select {
   background: transparent;
   color: inherit;

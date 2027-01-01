@@ -5,6 +5,8 @@
 // thread/turn/item notifications back into the existing claude:* event shape
 // consumed by the renderer.
 
+mod persistent;
+
 use crate::app_data;
 use crate::codex_account_store;
 use crate::codex_auth;
@@ -253,12 +255,23 @@ impl CodexConnection {
 
     // The catalog belongs to the authenticated app-server, not to BAT's
     // built-in picker. Never infer access from a model name or another login.
+    fn model_catalog(&self, app: &HostContext) -> Result<Value, String> {
+        let mut rows = Vec::new();
+        let mut cursor = Value::Null;
+        let mut seen = HashSet::new();
+        loop {
+            let page = self.request_logged(app, "catalog", "model/list",
+                json!({"limit":100,"includeHidden":false,"cursor":cursor}), Duration::from_secs(5))?;
+            rows.extend(page["data"].as_array().ok_or("Invalid Codex model catalog")?.iter().cloned());
+            let Some(next) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else { break; };
+            if !seen.insert(next.to_owned()) { return Err("Repeated Codex catalog cursor".into()); }
+            cursor = json!(next);
+        }
+        Ok(json!({"data": rows}))
+    }
+
     fn blue_models(&self, app: &HostContext) -> Result<Vec<String>, String> {
-        let page = self.request_logged(
-            app, "daybreak", "model/list", json!({ "limit": 100, "includeHidden": false }),
-            Duration::from_secs(5),
-        )?;
-        Ok(blue_models_from_catalog(&page))
+        self.model_catalog(app).map(|page| blue_models_from_catalog(&page))
     }
 
     fn request_logged(
@@ -499,6 +512,7 @@ struct CodexSession {
     fast_mode_epoch: u64,
     turn_fast_mode: bool,
     turn_blue_model: Option<String>,
+    persistent: persistent::Persistent,
     fast_mode_data_dir: Option<PathBuf>,
     context_window: u64,
     start_time: Instant,
@@ -641,7 +655,9 @@ impl CodexSession {
             "lastQueryCalls": 1,
             "codexSandboxMode": self.sandbox_mode,
             "codexApprovalPolicy": self.approval_policy,
-            "effort": self.effort,
+            "effort": self.turn_effort(),
+            "persistent": self.persistent.metadata(self.is_running),
+            "activeTurnId": self.active_turn_id.as_ref().filter(|_| self.is_running),
             "fastMode": fast_mode,
             "turnBlueModel": self.turn_blue_model.as_ref().filter(|_| self.is_running),
             "fastModePending": fast_mode != self.turn_fast_mode,
@@ -708,7 +724,7 @@ fn remember_ignored_turn(session: &mut CodexSession, turn_id: String) {
 
 fn turn_is_stale_for_session(session: &CodexSession, method: &str, turn_id: &str) -> bool {
     session.ignored_turn_ids.iter().any(|id| id == turn_id)
-        || (method != "turn/started"
+        || ((method != "turn/started" || session.persistent_running())
             && session.active_turn_id.as_deref().is_some_and(|active| active != turn_id))
 }
 
@@ -3887,6 +3903,7 @@ impl CodexAppServerState {
                 .map_err(|_| "codex sessions lock poisoned".to_string())?;
             for (session_id, session) in sessions.iter_mut() {
                 session.thread_id = None;
+                session.persistent = Default::default();
                 session.thread_has_started_turn = false;
                 session.active_turn_id = None;
                 session.active_turn_key = None;
@@ -4492,6 +4509,7 @@ impl CodexAppServerState {
                 .map_err(|_| "codex sessions lock poisoned".to_string())?;
             for (session_id, session) in sessions.iter_mut() {
                 session.thread_id = None;
+                session.persistent = Default::default();
                 session.thread_has_started_turn = false;
                 session.active_turn_id = None;
                 session.active_turn_key = None;
@@ -4679,11 +4697,20 @@ impl CodexAppServerState {
             }
         }
         let sessions = self.inner.sessions.lock().expect("codex sessions lock");
-        if sessions.len() == 1 {
-            sessions.keys().next().cloned()
-        } else {
-            None
+        if sessions.len() != 1 {
+            return None;
         }
+        let (id, session) = sessions.iter().next()?;
+        if session.persistent_running() {
+            // An unrelated thread/started notification must not retarget a
+            // live Steer or the host watchdog through the single-tab fallback.
+            let thread = thread_id_from_params(params)
+                .or_else(|| params["thread"]["id"].as_str().map(str::to_owned));
+            if thread.is_some() && thread != session.thread_id {
+                return None;
+            }
+        }
+        Some(id.clone())
     }
 
     fn stale_turn_notification(
@@ -4760,13 +4787,32 @@ impl CodexAppServerState {
         app: &HostContext,
         thread_id: &str,
         owner_session_id: &str,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, BridgeError> {
+        self.claim_thread(app, thread_id, owner_session_id, None)
+    }
+
+    fn claim_thread(
+        &self,
+        app: &HostContext,
+        thread_id: &str,
+        owner_session_id: &str,
+        resumed: Option<CodexSession>,
+    ) -> Result<Vec<String>, BridgeError> {
         let mut status_updates: Vec<(String, Value)> = Vec::new();
         let mut remote_turns_to_interrupt: Vec<String> = Vec::new();
         let mut ownership_logs: Vec<String> = Vec::new();
 
         {
             let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
+            if sessions.iter().any(|(id, s)| id != owner_session_id
+                && s.thread_id.as_deref() == Some(thread_id) && s.persistent_running()) {
+                return Err(bridge_error("Persistent work is running. Reopen the original panel to follow or steer it."));
+            }
+            // A resume can race a turn started in another panel during the
+            // thread/resume RPC. Install its snapshot only after winning ownership.
+            if let Some(session) = resumed {
+                sessions.insert(owner_session_id.to_owned(), session);
+            }
             let mut owner_ignored_turns: Vec<String> = Vec::new();
 
             for (session_id, session) in sessions.iter_mut() {
@@ -4822,13 +4868,9 @@ impl CodexAppServerState {
                     remember_ignored_turn(owner, turn_id);
                 }
             }
+            self.inner.thread_to_session.lock().expect("codex thread map lock")
+                .insert(thread_id.to_string(), owner_session_id.to_string());
         }
-
-        self.inner
-            .thread_to_session
-            .lock()
-            .expect("codex thread map lock")
-            .insert(thread_id.to_string(), owner_session_id.to_string());
 
         for (session_id, metadata) in status_updates {
             emit(app, "claude:status", &session_id, "meta", metadata);
@@ -4837,7 +4879,7 @@ impl CodexAppServerState {
             log_codex(app, owner_session_id, message);
         }
 
-        remote_turns_to_interrupt
+        Ok(remote_turns_to_interrupt)
     }
 
     fn turn_operation_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -5335,6 +5377,7 @@ impl CodexAppServerState {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: app.data_dir_opt(),
             context_window: codex_context_window_for_model(&model),
             start_time: Instant::now(),
@@ -5436,7 +5479,7 @@ impl CodexAppServerState {
                 }
             }
         }
-        self.take_thread_ownership(app, &thread_id, &session_id);
+        self.take_thread_ownership(app, &thread_id, &session_id)?;
         // send_message takes the same operation lock.
         drop(guard);
 
@@ -5566,6 +5609,20 @@ impl CodexAppServerState {
         sdk_session_id: String,
         options: Option<Value>,
     ) -> Result<Value, BridgeError> {
+        // Reconnecting must not reconfigure a live thread or interrupt another
+        // panel's work. Reuse the original owner and its in-flight snapshot.
+        let reattach = {
+            let sessions = self.inner.sessions.lock().expect("codex sessions lock");
+            if sessions.iter().any(|(id, s)| s.persistent_running()
+                && (id == &session_id) != (s.thread_id.as_ref() == Some(&sdk_session_id))) {
+                return Err(bridge_error("Persistent work is running. Reopen the original panel to follow or steer it."));
+            }
+            sessions.get(&session_id).is_some_and(CodexSession::persistent_running)
+        };
+        if reattach {
+            return self.attach_existing_session(app, &session_id)
+                .ok_or_else(|| bridge_error("Session closed while reconnecting"));
+        }
         let options = options.unwrap_or(Value::Null);
         let cwd = effective_cwd(&options, "resumeSession")?;
         let model = options
@@ -5635,6 +5692,7 @@ impl CodexAppServerState {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: app.data_dir_opt(),
             context_window,
             start_time: Instant::now(),
@@ -5668,12 +5726,13 @@ impl CodexAppServerState {
             warned_stale_turn_ids: Vec::new(),
             stale_turn_event_counts: HashMap::new(),
         };
-        self.inner
-            .sessions
-            .lock()
-            .expect("codex sessions lock")
-            .insert(session_id.clone(), session.clone());
-        let takeover_turns = self.take_thread_ownership(app, &sdk_session_id, &session_id);
+        let takeover_turns = match self.claim_thread(app, &sdk_session_id, &session_id, Some(session.clone())) {
+            Ok(turns) => turns,
+            Err(error) => {
+                emit(app, "claude:resume-loading", &session_id, "loading", json!(false));
+                return Err(error);
+            }
+        };
         let mut takeover_turns_to_remember: Vec<String> = Vec::new();
         for turn_id in takeover_turns {
             match self.interrupt_turn_for_replacement(
@@ -5794,6 +5853,10 @@ impl CodexAppServerState {
         if let Err(error) = validate_audio_paths(&audio_paths) {
             return Ok(json!({ "ok": false, "error": error }));
         }
+        if self.inner.sessions.lock().expect("codex sessions lock").get(&session_id)
+            .is_some_and(CodexSession::persistent_running) {
+            return Ok(json!({"ok":false,"error":"Persistent turn is active. Use Steer or stop it first."}));
+        }
         // Freeze the preference before thread/process startup can block. A
         // checkbox change during startup still belongs to the following turn.
         let (fast_mode, fast_mode_epoch) = {
@@ -5896,7 +5959,7 @@ impl CodexAppServerState {
             (
                 session_thread_id,
                 session.model.clone(),
-                session.effort.clone(),
+                session.turn_effort().to_owned(),
                 session.cwd.clone(),
                 session.approval_policy.clone(),
                 session.sandbox_mode.clone(),
@@ -5912,11 +5975,29 @@ impl CodexAppServerState {
             }
         };
         // Query the connection that will run this turn, outside the session lock.
-        // Older runtimes and unavailable catalogs fall back to standard mode.
+        // Blue can fall back to standard mode. Persistent requires explicit support.
+        let persistent_catalog = if effort == "persistent" {
+            match connection.model_catalog(app) {
+                Ok(page) if persistent::models(&page).iter().any(|m| m == codex_base_model(&model)) => Some(page),
+                _ => {
+                    cleanup_temp_images(temp_image_paths);
+                    return Ok(json!({"ok":false,"error":"Cannot confirm Persistent support on this host. Check the model and account or turn Persistent off."}));
+                }
+            }
+        } else { None };
         let blue_mode = use_blue_for_turn(read_codex_settings(app).codex_blue_mode, &model, || {
-            connection.blue_models(app)
+            match &persistent_catalog {
+                Some(page) => Ok(blue_models_from_catalog(page)),
+                None => connection.blue_models(app),
+            }
         });
-        let takeover_turns = self.take_thread_ownership(app, &thread_id, &session_id);
+        let takeover_turns = match self.take_thread_ownership(app, &thread_id, &session_id) {
+            Ok(turns) => turns,
+            Err(err) => {
+                cleanup_temp_images(temp_image_paths);
+                return Err(err);
+            }
+        };
         let mut turns_to_remember: Vec<String> = Vec::new();
         for turn_id in takeover_turns {
             match self.interrupt_turn_for_replacement(
@@ -5972,7 +6053,7 @@ impl CodexAppServerState {
                 }
             }
         }
-        let local_turn_key = {
+        let (local_turn_key, watch) = {
             let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
             let Some(session) = sessions.get_mut(&session_id) else {
                 cleanup_temp_images(temp_image_paths);
@@ -5983,6 +6064,17 @@ impl CodexAppServerState {
                 );
                 return Err(bridge_error("Codex session not started"));
             };
+            let owns_thread = self.inner.thread_to_session.lock().expect("codex thread map lock")
+                .get(&thread_id) == Some(&session_id);
+            if !owns_thread || session.thread_id.as_ref() != Some(&thread_id)
+                || session.turn_effort() != effort || session.model != model
+            {
+                cleanup_temp_images(temp_image_paths);
+                return Ok(json!({"ok":false,"error":"Codex configuration changed. Please resend."}));
+            }
+            let watch = session.persistent.begin(
+                session.input_tokens.saturating_add(session.output_tokens), session.thread_has_started_turn,
+            );
             cleanup_session_temp_images(session);
             session.temporary_image_paths.append(&mut temp_image_paths);
             session.abort_requested = false;
@@ -6016,8 +6108,11 @@ impl CodexAppServerState {
                 "meta",
                 session.metadata(),
             );
-            local_turn_key
+            (local_turn_key, watch)
         };
+        if let Some(started) = watch {
+            self.watch_limits(app, &session_id, started);
+        }
         // Keep the turn's tier through retries. A new preference affects the
         // next turn, while host policy revocation still applies immediately.
         let turn_params = |thread: &str, input: Value| {
@@ -6089,7 +6184,7 @@ impl CodexAppServerState {
                                 &session_id,
                                 format!("thread/resume ok; retrying turn/start thread={thread_id}"),
                             );
-                            self.take_thread_ownership(app, &thread_id, &session_id);
+                            self.take_thread_ownership(app, &thread_id, &session_id)?;
                             match connection.request_logged(
                                 app,
                                 &session_id,
@@ -6218,7 +6313,12 @@ impl CodexAppServerState {
                 .expect("codex sessions lock")
                 .get_mut(&session_id)
             {
-                apply_turn_start_response(session, &local_turn_key, turn_id)
+                let needs_status = session.active_turn_id.is_none();
+                let applied = apply_turn_start_response(session, &local_turn_key, turn_id);
+                if applied && needs_status {
+                    emit(app, "claude:status", &session_id, "meta", session.metadata());
+                }
+                applied
             } else {
                 false
             };
@@ -6300,10 +6400,14 @@ impl CodexAppServerState {
         let _turn_operation_guard = turn_operation_lock
             .lock()
             .map_err(|_| bridge_error("Codex turn operation lock poisoned"))?;
+        self.abort_session_locked(app, session_id)
+    }
+
+    fn abort_session_locked(&self, app: &HostContext, session_id: String) -> Result<Value, BridgeError> {
         // Answer any approval prompt with "cancel" first so a pending approval
         // cannot keep the turn (and the interrupt below) blocked.
         self.cancel_pending_approvals(app, &session_id);
-        let (thread_id, mut interrupt_turn_id, is_running) = {
+        let (thread_id, mut interrupt_turn_id, is_running, persistent_running) = {
             let sessions = self.inner.sessions.lock().expect("codex sessions lock");
             let Some(session) = sessions.get(&session_id) else {
                 log_codex(app, &session_id, "abort_session ignored: session not found");
@@ -6323,6 +6427,7 @@ impl CodexAppServerState {
                 session.thread_id.clone(),
                 session.active_turn_id.clone(),
                 session.is_running,
+                session.persistent_running(),
             )
         };
 
@@ -6351,7 +6456,12 @@ impl CodexAppServerState {
             );
             return Ok(json!({ "ok": true, "alreadyFinished": true }));
         };
-        let connection = self.ensure_session_connection(app, &session_id).map_err(bridge_error)?;
+        let connection = if persistent_running {
+            self.for_session(&session_id).live_connection()
+                .ok_or_else(|| bridge_error("Cannot stop Persistent work while Codex is disconnected."))?
+        } else {
+            self.ensure_session_connection(app, &session_id).map_err(bridge_error)?
+        };
         let resolution = match self.interrupt_turn_for_replacement(
             app,
             &connection,
@@ -6511,6 +6621,7 @@ impl CodexAppServerState {
             session.last_output_tokens = 0;
             session.last_cache_read_tokens = 0;
             session.num_turns = 0;
+            session.persistent = Default::default();
             session.last_turn_started_at = None;
             session.last_turn_first_token_ms = None;
             session.last_turn_duration_ms = None;
@@ -6628,7 +6739,7 @@ impl CodexAppServerState {
             if let Some(old_thread_id) = snapshot.thread_id.as_deref() {
                 if old_thread_id != thread_id { self.remove_thread_owner_if_session(old_thread_id, session_id); }
             }
-            self.take_thread_ownership(app, thread_id, session_id);
+            self.take_thread_ownership(app, thread_id, session_id)?;
         }
         emit(app, "claude:status", session_id, "meta", meta.clone());
         emit(app, "claude:resume-loading", session_id, "loading", json!(false));
@@ -6641,6 +6752,14 @@ impl CodexAppServerState {
     pub fn rest_session(&self, app: &HostContext, session_id: &str) -> Option<Value> {
         let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
         let session = sessions.get_mut(session_id)?;
+        // Manual rest clears the local turn id. Keep the native turn and its
+        // budget under host supervision until it has actually stopped.
+        if session.persistent_running() {
+            let msg = make_system_message(session_id, "Stop Persistent work before putting this session to rest.".into());
+            push_session_item(session, msg.clone());
+            emit(app, "claude:message", session_id, "message", msg);
+            return Some(json!(false));
+        }
         session.is_resting = true;
         session.is_running = false;
         session.active_turn_id = None;
@@ -6793,6 +6912,10 @@ impl CodexAppServerState {
         if session.model == model {
             return Some(json!(true));
         }
+        if session.persistent_running() { return Some(json!(false)); }
+        if codex_base_model(&session.model) != codex_base_model(&model) {
+            session.persistent = Default::default();
+        }
         session.model = model;
         if !supports_codex_fast_mode(&session.model) { session.fast_mode = false; }
         session.context_window = codex_context_window_for_model(&session.model);
@@ -6826,10 +6949,13 @@ impl CodexAppServerState {
     pub fn set_effort(&self, app: &HostContext, session_id: &str, effort: String) -> Option<Value> {
         let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
         let session = sessions.get_mut(session_id)?;
+        // Persistent is opt-in through turn_control, with host catalog validation.
+        if effort == "persistent" || session.persistent_running() { return Some(json!(false)); }
         let next = normalize_effort(Some(&effort));
-        if session.effort == next {
+        if session.effort == next && session.persistent.limits.is_none() {
             return Some(json!(true));
         }
+        session.persistent = Default::default();
         session.effort = next;
         let meta = session.metadata();
         let msg = make_system_message(
@@ -7513,11 +7639,17 @@ fn handle_notification(
         "thread/tokenUsage/updated" => handle_usage_updated(app, state, &session_id, &params),
         "item/started" => {
             if let Some(item) = params.get("item") {
+                if item["type"] == "sleep" {
+                    state.sleep_event(app, &session_id, &params, true);
+                }
                 handle_item_started(app, state, &session_id, item);
             }
         }
         "item/completed" => {
             if let Some(item) = params.get("item") {
+                if item["type"] == "sleep" {
+                    state.sleep_event(app, &session_id, &params, false);
+                }
                 handle_item_completed(app, state, &session_id, item);
             }
         }
@@ -8265,7 +8397,16 @@ fn handle_usage_updated(
     let Some(session) = sessions.get_mut(session_id) else {
         return;
     };
+    if turn_id_from_params(params).is_some_and(|turn| turn_is_stale_for_session(session, "thread/tokenUsage/updated", &turn)) {
+        return;
+    }
     update_session_usage(session, params);
+    if session.persistent_running() {
+        session.persistent.usage(
+            session.input_tokens.saturating_add(session.output_tokens),
+            session.last_input_tokens.saturating_add(session.last_output_tokens),
+        );
+    }
     emit(app, "claude:status", session_id, "meta", session.metadata());
 }
 
@@ -8618,6 +8759,7 @@ mod tests {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: None,
             context_window: GPT_5_6_CONTEXT_WINDOW_FALLBACK,
             start_time: Instant::now(),
@@ -8676,6 +8818,140 @@ mod tests {
         host.manage(crate::event_hub::RuntimeEventHubState::default());
         host.manage(crate::commands::notification::AgentNotificationState::default());
         (HostContext::from_headless(Arc::new(host)), events)
+    }
+
+    #[test]
+    fn persistent_effort_only_overrides_the_current_session() {
+        let mut session = test_codex_session();
+        session.model = "gpt-6.3-astra:872k".into();
+        session.persistent.limits = Some(Default::default());
+        let params = build_turn_start_params(
+            "thread-1", json!([]), &session.model, session.turn_effort(),
+            &session.approval_policy, &session.sandbox_mode, false,
+        );
+        assert_eq!(params["effort"], "persistent");
+        assert_eq!(params["model"], "gpt-6.3-astra");
+        assert_eq!(session.metadata()["effort"], "persistent");
+        assert_eq!(session.effort, "high");
+        session.persistent = Default::default();
+        assert_eq!(session.turn_effort(), "high");
+    }
+
+    // Supply one JSON-RPC acknowledgement to the existing test connection.
+    // This exercises the real sender and host event paths without an API turn.
+    #[cfg(not(feature = "desktop"))]
+    fn persistent_test_reply(state: &CodexAppServerState, response: Value) {
+        let connection = reload_test_connection();
+        let pending = connection.pending.clone();
+        *state.inner.connection.lock().unwrap() = Some(connection);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(tx) = pending.take(1) {
+                    let _ = tx.send(Ok(response));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn persistent_steer_requires_ack_and_limit_stops_the_same_turn_without_a_client() {
+        let (app, events) = session_sync_test_host();
+        let state = CodexAppServerState::default();
+        let id = "session-1";
+        let mut session = test_codex_session();
+        session.persistent.limits = Some(persistent::Limits { tokens: 10, minutes: 0 });
+        let started = session.persistent.begin(0, false).unwrap();
+        session.assistant_text = "partial".into();
+        state.inner.sessions.lock().unwrap().insert(id.into(), session);
+
+        let request = json!({"op":"steer", "expectedTurnId":"turn-1", "text":"keep testing"});
+        persistent_test_reply(&state, json!({"turnId":"other"}));
+        assert!(state.turn_control(&app, id, request.clone()).is_err());
+        assert_eq!(state.session_state_for_client(id, true).unwrap()["messages"], json!([]));
+
+        persistent_test_reply(&state, json!({"turnId":"turn-1"}));
+        let reply = state.turn_control(&app, id, request).unwrap();
+        assert_eq!(reply["turnId"], "turn-1");
+        let snapshot = state.session_state_for_client(id, true).unwrap();
+        assert_eq!(snapshot["messages"][0]["kind"], "steer");
+        assert_eq!(snapshot["streamingText"], "partial");
+        assert_eq!(snapshot["isStreaming"], true);
+        assert_eq!(snapshot["meta"]["activeTurnId"], "turn-1");
+
+        persistent_test_reply(&state, json!({}));
+        state.watch_limits(&app, id, started);
+        handle_usage_updated(&app, &state, id, &json!({
+            "turnId":"turn-1", "tokenUsage":{"total":{"inputTokens":6,"outputTokens":4}}
+        }));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !events.lock().unwrap().iter().any(|(name, _)| name == "claude:turn-end") {
+            assert!(Instant::now() < deadline, "host did not interrupt the bounded turn");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stopped = state.session_state_for_client(id, true).unwrap();
+        assert_eq!(stopped["isStreaming"], false);
+        assert_eq!(stopped["meta"]["persistent"]["limitReached"], "token");
+        assert_eq!(stopped["meta"]["persistent"]["tokensUsed"], 10);
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn persistent_host_keeps_sleep_usage_and_turn_identity_on_reconnect() {
+        let (app, _) = session_sync_test_host();
+        let state = CodexAppServerState::default();
+        let id = "session-1";
+        let mut session = test_codex_session();
+        session.persistent.limits = Some(persistent::Limits { tokens: 500, minutes: 10 });
+        session.persistent.begin(100, true);
+        state.inner.sessions.lock().unwrap().insert(id.into(), session);
+        let sleep = |event: &str, key: &str| handle_notification(&app, &state, event, json!({
+            "threadId":"thread-1", "turnId":"turn-1",
+            "item":{"type":"sleep","id":key,"durationMs":120000}
+        }));
+        sleep("item/started", "sleep-2");
+        sleep("item/completed", "sleep-1");
+        handle_notification(&app, &state, "thread/tokenUsage/updated", json!({
+            "threadId":"thread-1","turnId":"turn-1",
+            "tokenUsage":{"total":{"inputTokens":150,"outputTokens":20,"cachedInputTokens":25}}
+        }));
+        handle_notification(&app, &state, "thread/started", json!({"thread":{"id":"unrelated"}}));
+        assert_eq!(state.get_session_meta(id).unwrap()["sdkSessionId"], "thread-1");
+        assert!(state.take_thread_ownership(&app, "thread-1", "other").is_err());
+        assert!(state.claim_thread(&app, "thread-1", "other", Some(test_codex_session())).is_err());
+        assert!(!state.is_owned("other"));
+        assert!(state.resume_session(&app, "other".into(), "thread-1".into(), None).is_err());
+        assert!(state.resume_session(&app, id.into(), "other".into(), None).is_err());
+        for reply in [
+            state.resume_session(&app, id.into(), "thread-1".into(), None),
+            state.client_resume(&app, id.into(), "thread-1".into(), None),
+        ] {
+            assert_eq!(reply.unwrap()["alreadyLive"], true);
+        }
+        assert_eq!(state.rest_session(&app, id), Some(json!(false)));
+        let replacement = state.send_message(&app, id.into(), "no".into(), vec![], vec![]).unwrap();
+        assert_eq!(replacement["ok"], false);
+        let stale = json!({"op":"steer","text":"no","expectedTurnId":"turn-0"});
+        assert!(state.turn_control(&app, id, stale).unwrap_err().contains("changed"));
+        let snapshot = state.session_state_for_client(id, true).unwrap();
+        assert_eq!(snapshot["isStreaming"], true);
+        assert_eq!(snapshot["meta"]["activeTurnId"], "turn-1");
+        let info = &snapshot["meta"]["persistent"];
+        assert_eq!(info["tokensUsed"], 70);
+        assert_eq!(info["limits"]["tokens"], 500);
+        assert!(info["sleepRemainingMs"].as_u64().unwrap() > 0);
+        sleep("item/completed", "sleep-2");
+        let after = state.session_state_for_client(id, false).unwrap();
+        assert!(after["meta"]["persistent"]["sleepRemainingMs"].is_null());
+        let off = json!({"op":"configure","model":"gpt-5.6-sol","limits":null});
+        assert!(state.turn_control(&app, id, off.clone()).is_err());
+        state.inner.sessions.lock().unwrap().get_mut(id).unwrap().is_running = false;
+        let meta = state.turn_control(&app, id, off).unwrap();
+        assert_eq!(meta["effort"], "high");
+        assert!(meta["persistent"].is_null());
     }
 
     #[test]
@@ -9660,6 +9936,7 @@ mod tests {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: None,
             context_window: codex_context_window_for_model("gpt-5.6-sol"),
             start_time: Instant::now(),
@@ -9715,6 +9992,7 @@ mod tests {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: None,
             context_window: DEFAULT_CODEX_CONTEXT_WINDOW,
             start_time: Instant::now(),
@@ -9778,6 +10056,7 @@ mod tests {
             fast_mode_epoch: 0,
             turn_fast_mode: false,
             turn_blue_model: None,
+            persistent: Default::default(),
             fast_mode_data_dir: None,
             context_window: DEFAULT_CODEX_CONTEXT_WINDOW,
             start_time: Instant::now(),

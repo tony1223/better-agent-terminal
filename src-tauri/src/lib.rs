@@ -418,6 +418,7 @@ fn app_builder(headless: bool) -> tauri::Builder<tauri::Wry> {
             claude_cmd::claude_account_mark_warning_shown,
             claude_cmd::codex_account_info,
             claude_cmd::codex_blue_models,
+            claude_cmd::codex_turn_control,
             claude_cmd::codex_account_list,
             claude_cmd::codex_account_switch,
             claude_cmd::codex_unified_status,

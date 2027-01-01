@@ -889,6 +889,8 @@ function createTauriHost(): BatAppAPI {
     codex: {
       accountInfo: () => getInvoke()<unknown>('codex_account_info'),
       blueModels: () => getInvoke()<string[]>('codex_blue_models'),
+      turnControl: (sessionId: string, request: import('./utils/codex-persistent').TurnControl) =>
+        getInvoke()<unknown>('codex_turn_control', { sessionId, request }),
       accountList: () => getInvoke()<unknown>('codex_account_list'),
       accountSwitch: (codexHome: string) =>
         getInvoke()<unknown>('codex_account_switch', { codexHome }),

@@ -13,10 +13,34 @@ import {
 import { clampToolOutputText, TOOL_OUTPUT_RENDER_LIMIT } from '../renderer/src/components/CodexAgentPanel.helpers'
 import { parseGeneratedImageResult, resolveToolImage } from '../renderer/src/utils/agent-tool-image'
 import { getClaudeModelPricing } from '../renderer/src/utils/claude-model-pricing'
+import { parseLimits, parsePersistentCommand, persistentActivity, supportsPersistent } from '../renderer/src/utils/codex-persistent'
 import { codexAttachmentMode, prepareCodexAttachments } from '../renderer/src/utils/codex-attachments'
 
 async function main() {
   const model = 'gpt-6.3-astra:872k'
+  assert.equal(supportsPersistent(model, []), false)
+  assert.equal(supportsPersistent(model, ['gpt-6.3-astra']), true)
+  assert.equal(supportsPersistent('gpt-6.3-astra:272k', ['gpt-6.3-astra']), true)
+  assert.equal(supportsPersistent('gpt-6.2-astra', ['gpt-6.3-astra']), false)
+  assert.equal(parsePersistentCommand('/persistent'), 'toggle')
+  assert.equal(parsePersistentCommand(' /persistent on '), 'on')
+  assert.equal(parsePersistentCommand('/persistent off'), 'off')
+  assert.equal(parsePersistentCommand('/persistent 5'), 'invalid')
+  assert.equal(parsePersistentCommand('/persistent-file'), null)
+  assert.deepEqual(parseLimits('0', '0'), { minutes: 0, tokens: 0 })
+  for (const invalid of ['1.5', '-1', '', '1e3', '9007199254740992']) {
+    assert.equal(parseLimits('0', invalid), null)
+  }
+  assert.equal(parseLimits('4294967296', '0'), null)
+  const activity = { limits: { minutes: 30, tokens: 200 }, tokensUsed: 30, elapsedMs: 60000,
+    sleepRemainingMs: 10500, limitReached: null }
+  const en = JSON.parse(await readFile('renderer/src/locales/en.json', 'utf8')).claude.persistent
+  const label = (key: string) => en[key]
+  assert.match(persistentActivity(activity, -1000, label), /Resting · 00:00:11 · 00:01:00/)
+  assert.match(persistentActivity(activity, 2500, label), /Resting · 00:00:08 · 00:01:02.*30 \/ 200 tokens/)
+  assert.match(persistentActivity(activity, 12000, label), /Waking/)
+  assert.match(persistentActivity({ ...activity, sleepRemainingMs: null }, 500, label), /Running/)
+  assert.match(persistentActivity({ ...activity, limitReached: 'token' }, 500, label), /Stopping/)
   const clip = { name: 'voice.WAV', path: 'C:\\my clips\\voice.WAV' }
   const movie = { name: 'movie.mp4', path: '/host/movie.mp4' }
   const webm = { name: 'recording.webm', path: '/host/recording.webm' }
@@ -106,9 +130,17 @@ async function main() {
     'Codex live status must synchronize the authoritative backend running state',
   )
   assert.equal(
-    source.includes("if (isCodexSession && message.role === 'user') setIsStreaming(true)"),
+    source.includes("if (isCodexSession && message.role === 'user' && message.kind !== 'steer') setIsStreaming(true)"),
     true,
-    'Codex user echoes should recover running state against older remote hosts',
+    'Codex user echoes should recover running state except for late steer acknowledgements',
+  )
+  assert.match(source, /if \(message.kind !== 'steer'\) \{\s*streamingThinkingStore\.reset\(''\)\s*streamingTextStore\.reset\(''\)/)
+  assert.ok(source.includes('if (m.persistent) disableAutoContinue()'))
+  assert.ok(/if \(persistent && isStreaming\) \{\s+await steerTurn\(\)/.test(source))
+  assert.ok(source.includes("op: 'steer', expectedTurnId: activeTurnId"))
+  assert.ok(
+    source.includes("if (reply?.turnId !== activeTurnId)"),
+    'Clear the draft only after the host confirms which turn it steered',
   )
   assert.equal(
     source.includes("trimmed === '/sac'"),

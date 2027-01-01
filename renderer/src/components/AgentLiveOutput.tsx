@@ -8,7 +8,10 @@ import { translateRuntimeMessage } from '../utils/runtime-status-message'
 import { LinkedText } from './PathLinker'
 import { ReasoningSummary } from './ReasoningSummary'
 
+import { persistentActivity, type PersistentState } from '../utils/codex-persistent'
+
 interface RuntimeMeta {
+  persistent?: PersistentState | null
   runtimeStatus?: string | null
   runtimeMessage?: string | null
   runtimeStatusStartedAt?: number | null
@@ -95,11 +98,23 @@ export function AgentTurnStatus({ live, inline = false }: { live: LiveProps; inl
   const reasoning = useSyncExternalStore(thinking.subscribe, thinking.hasContent)
   const activity = responding ? t('claude.turnResponding') : reasoning ? t('claude.thinking') : t('claude.turnWorking')
   const now = useSyncExternalStore(clock.subscribe, clock.getSnapshot)
+  // Anchor host durations to the receiving clock (remote clocks may differ).
+  const persistent = meta?.persistent
+  const receivedAt = useMemo(() => Date.now(), [persistent])
   if (clock.startedAt === null) return null
   const elapsed = Math.max(0, Math.floor((now - clock.startedAt) / 1000))
   const quiet = awaitingUser ? 0 : Math.max(0, Math.floor((now - (lastEvent.current ?? now)) / 1000))
-  const stalled = quiet >= 30
+  const stalled = !persistent && quiet >= 30
   const message = stalled ? t('claude.turnQuiet', { quiet, elapsed }) : runtimeWaitingMessage(t, meta, now)
+  // The footer keeps ticking even when a sleep interrupts the response.
+  if (persistent && inline && (persistent.sleepRemainingMs !== null || persistent.limitReached)) return null
+  if (persistent && !awaitingUser && !inline) return (
+    <div className="claude-turn-status codex-persistent-status">
+      <span className="claude-turn-status-dot" />
+      <span className="claude-turn-status-text">{persistentActivity(persistent, now - receivedAt, key => t(`claude.persistent.${key}`))}</span>
+      <span className="claude-turn-status-hint">{t('claude.turnStopHint')}</span>
+    </div>
+  )
   if (inline) return (
     <div className="tl-item">
       <div className="tl-dot dot-thinking" />

@@ -3034,6 +3034,11 @@ fn invoke_rust_for_remote(
                     .unwrap_or_else(|| json!(false)))
             })
         }
+        "claude:codex-turn-control" => {
+            let session = string_param(params, "sessionId", channel);
+            session.and_then(|id| ctx.state::<CodexAppServerState>()
+                .turn_control(ctx, &id, params["request"].clone()))
+        }
         "claude:set-effort" => {
             let Some(route) = codex_for_remote_session(ctx, channel, params) else {
                 return None;

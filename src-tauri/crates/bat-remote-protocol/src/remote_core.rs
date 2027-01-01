@@ -482,6 +482,7 @@ fn legacy_v1_param_keys(channel: &str) -> Option<&'static [&'static str]> {
         "claude:set-codex-sandbox-mode" => Some(&["sessionId", "mode"]),
         "claude:set-codex-approval-policy" => Some(&["sessionId", "policy"]),
         "claude:set-model" => Some(&["sessionId", "model", "autoCompactWindow"]),
+        "claude:codex-turn-control" => Some(&["sessionId", "request"]),
         "claude:set-effort" => Some(&["sessionId", "effort"]),
         "claude:set-fast-mode" => Some(&["sessionId", "enabled"]),
         "claude:cleanup-worktree" => Some(&["sessionId", "deleteBranch"]),
@@ -1320,6 +1321,13 @@ mod tests {
 
     #[test]
     fn maps_legacy_claude_args_to_named_params() {
+        for channel in ["agent:codex-turn-control", "claude:codex-turn-control"] {
+            let request = json!({"op":"steer","text":"check","expectedTurnId":"turn-1"});
+            assert_eq!(
+                legacy_v1_args_to_params(channel, &[json!("s1"), request.clone()]),
+                json!({ "sessionId": "s1", "request": request })
+            );
+        }
         for channel in ["agent:reload-session", "claude:reload-session"] {
             assert_eq!(legacy_v1_args_to_params(channel, &[json!("s1")]), json!({ "sessionId": "s1" }));
             assert_eq!(invoke_params_for_protocol(RemoteProtocol::V2, channel, &[], Some(json!({ "sessionId": "s1" }))),
