@@ -2831,7 +2831,7 @@ impl ClaudeRuntimeRouter {
                         false,
                         Some(message),
                     );
-                    let _ = self.codex.stop_session(session_id.clone());
+                    let _ = self.codex.stop_session(&self.app, session_id.clone());
                     return Err(err);
                 }
             }
@@ -2899,7 +2899,7 @@ impl ClaudeRuntimeRouter {
     async fn stop_session(&self, session_id: String) -> Result<Value, BridgeError> {
         crate::rate_limit_resume::cancel(&self.app, &session_id);
         if self.codex.is_owned(&session_id) {
-            return Ok(self.codex.stop_session(session_id));
+            return Ok(self.codex.stop_session(&self.app, session_id));
         }
         self.sidecar_call(
             "claude.stopSession",
@@ -3077,7 +3077,7 @@ impl ClaudeRuntimeRouter {
                             sdk_session_id, err.message
                         )),
                     );
-                    let _ = self.codex.stop_session(session_id.clone());
+                    let _ = self.codex.stop_session(&self.app, session_id.clone());
 
                     let codex = self.codex.clone();
                     let codex_app = self.app.clone();
@@ -3118,7 +3118,7 @@ impl ClaudeRuntimeRouter {
                                     sdk_session_id, message
                                 )),
                             );
-                            let _ = self.codex.stop_session(session_id.clone());
+                            let _ = self.codex.stop_session(&self.app, session_id.clone());
                             return Err(start_err);
                         }
                     }
@@ -3134,7 +3134,7 @@ impl ClaudeRuntimeRouter {
                         false,
                         Some(message),
                     );
-                    let _ = self.codex.stop_session(session_id.clone());
+                    let _ = self.codex.stop_session(&self.app, session_id.clone());
                     return Err(err);
                 }
             }

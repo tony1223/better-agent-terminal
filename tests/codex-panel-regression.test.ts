@@ -10,13 +10,19 @@ import {
   normalizeClaudeModelSelection,
   sdkModelForClaudeSelection,
 } from '../renderer/src/utils/claude-model-presets'
-import { clampToolOutputText, TOOL_OUTPUT_RENDER_LIMIT } from '../renderer/src/components/CodexAgentPanel.helpers'
+import { clampToolOutputText, codexPermissionActions, TOOL_OUTPUT_RENDER_LIMIT } from '../renderer/src/components/CodexAgentPanel.helpers'
 import { parseGeneratedImageResult, resolveToolImage } from '../renderer/src/utils/agent-tool-image'
 import { getClaudeModelPricing } from '../renderer/src/utils/claude-model-pricing'
 import { parseLimits, parsePersistentCommand, persistentActivity, supportsPersistent } from '../renderer/src/utils/codex-persistent'
 import { codexAttachmentMode, prepareCodexAttachments } from '../renderer/src/utils/codex-attachments'
 
 async function main() {
+  const permission = { toolUseId: 'call-1', toolName: 'Bash', input: {} }
+  assert.deepEqual(codexPermissionActions(permission), ['yes', 'no', 'custom'])
+  assert.deepEqual(codexPermissionActions({ ...permission, suggestions: [{}] }), ['yes', 'dontAskAgain', 'no', 'custom'])
+  assert.deepEqual(codexPermissionActions({
+    ...permission, toolName: 'Computer Use', input: { mcpServer: 'cua_repl', app: 'chrome' },
+  }), ['yes', 'no'])
   const model = 'gpt-6.3-astra:872k'
   assert.equal(supportsPersistent(model, []), false)
   assert.equal(supportsPersistent(model, ['gpt-6.3-astra']), true)

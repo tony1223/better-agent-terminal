@@ -65,11 +65,12 @@ jobs:
       # rest: measured locally, our crate goes 196.9s -> 10.3-12.8s once the
       # target dir is warm. That is the whole point of the self-hosted leg.
       #
-      # Note the trade: one runner executes one job at a time, so the two Windows
-      # legs (all-in-one and lightweight) go from parallel to sequential. That is
-      # still a win only because the second leg reuses the first's target dir —
-      # they differ by bundle_mode, which the Rust build barely notices. Register
-      # a second runner if that assumption ever stops holding.
+      # One runner executes one job at a time, and a single runner made the two
+      # Windows legs (all-in-one and lightweight) sequential. That assumption did
+      # not hold: v3.2.14-pre.3 spent 583s + 228s and pre.4 891s + 509s back to
+      # back, so Windows finished 13.6 and 23.4 min in while every hosted leg was
+      # done inside 11. Register two runners with the same labels so the legs run
+      # in parallel again; each keeps its own warm target dir.
       #
       # Opt in by setting the repo variable WIN_RUNNER_LABELS to a JSON array of
       # the runner's labels — ["self-hosted","Windows","X64","bat-win"] is what
@@ -438,12 +439,16 @@ jobs:
         with:
           version: 10.33.2
 
+      # Hosted-only pnpm cache, for the same reason as the Rust caches below: a
+      # self-hosted runner keeps its pnpm store on disk between jobs, so restoring
+      # it from GHA is redundant and saving it back cost ~180s per Windows leg in
+      # Post Setup Node.js (v3.2.14-pre.2).
       - name: Setup Node.js
         if: env.BUILD_MATRIX_ENTRY == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'pnpm'
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
           cache-dependency-path: |
             pnpm-lock.yaml
             node-sidecar/pnpm-lock.yaml

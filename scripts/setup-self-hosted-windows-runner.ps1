@@ -40,6 +40,13 @@
 .PARAMETER RunnerDir
   Where the runner is installed. Defaults to C:\runner.
 
+.PARAMETER RunnerName
+  Name the runner registers under. Defaults to the computer name. The release
+  workflow has two Windows legs, and one runner runs them back to back, so a
+  build machine should carry two runners: run this script a second time with a
+  different -RunnerDir and -RunnerName (for example C:\runner2 and
+  <COMPUTERNAME>-2). Each runner keeps its own warm src-tauri/target.
+
 .PARAMETER Labels
   Extra labels beyond the automatic self-hosted/Windows/X64. The release workflow
   matches on whatever you put in the WIN_RUNNER_LABELS repo variable.
@@ -54,12 +61,17 @@
 
 .EXAMPLE
   .\setup-self-hosted-windows-runner.ps1 -Repo tony1223/better-agent-terminal -Token AXXX...
+
+.EXAMPLE
+  .\setup-self-hosted-windows-runner.ps1 -Repo tony1223/better-agent-terminal -Token AXXX... `
+    -RunnerDir C:\runner2 -RunnerName "$env:COMPUTERNAME-2"
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$Repo,
   [string]$Token,
   [string]$RunnerDir = 'C:\runner',
+  [string]$RunnerName = $env:COMPUTERNAME,
   [string[]]$Labels = @('bat-win'),
   [string]$ServiceAccount = "$env:USERDOMAIN\$env:USERNAME",
   [System.Security.SecureString]$ServicePassword,
@@ -248,7 +260,7 @@ if (Test-Path (Join-Path $RunnerDir '.runner')) {
     '--unattended',
     '--url', "https://github.com/$Repo",
     '--token', $Token,
-    '--name', $env:COMPUTERNAME,
+    '--name', $RunnerName,
     '--labels', $labelList,
     '--runasservice'
   )
@@ -272,7 +284,7 @@ if (Test-Path (Join-Path $RunnerDir '.runner')) {
     Pop-Location
     if ($plain) { $plain = $null; [GC]::Collect() }
   }
-  Ok "registered as $env:COMPUTERNAME with labels: self-hosted,Windows,X64,$labelList"
+  Ok "registered as $RunnerName with labels: self-hosted,Windows,X64,$labelList"
 }
 
 # ------------------------------------------------------------------ job PATH

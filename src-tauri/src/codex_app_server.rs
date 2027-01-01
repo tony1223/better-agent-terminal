@@ -331,10 +331,70 @@ impl CodexConnection {
     }
 }
 
-// A server->client approval request (item/commandExecution/requestApproval or
-// item/fileChange/requestApproval) waiting for the user's decision. The JSON-RPC
-// request must be answered on the same connection or codex blocks the turn.
+const MCP_ELICITATION: &str = "mcpServer/elicitation/request";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalKind {
+    Tool,
+    McpConfirmation,
+}
+
+impl ApprovalKind {
+    fn decision(self, result: &Value) -> &'static str {
+        match result["behavior"].as_str() {
+            Some("allow") if self == Self::Tool && result["dontAskAgain"] == true => {
+                "acceptForSession"
+            }
+            Some("allow") => "accept",
+            Some("cancel") if self == Self::McpConfirmation => "cancel",
+            _ => "decline",
+        }
+    }
+
+    fn response(self, decision: &str) -> Value {
+        match self {
+            Self::Tool => json!({ "decision": decision }),
+            Self::McpConfirmation => json!({
+                "action": decision,
+                "content": (decision == "accept").then(|| json!({})),
+                "_meta": null,
+            }),
+        }
+    }
+}
+
+// The permission card can answer confirmations only. Never invent answers to
+// form fields, follow auth URLs, or pass through private MCP metadata.
+fn mcp_confirmation(params: &Value) -> Option<(&'static str, Value)> {
+    let schema = &params["requestedSchema"];
+    if params["mode"] != "form"
+        || schema["type"] != "object"
+        || !schema["properties"].as_object()?.is_empty()
+        || schema.get("required").is_some_and(|fields| !fields.as_array().is_some_and(Vec::is_empty))
+        || params["message"].as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    let server = params["serverName"].as_str()?.trim();
+    if server.is_empty() {
+        return None;
+    }
+    // toolName is rendered in the translated HTML title. Keep it static.
+    let mut input = json!({ "mcpServer": server });
+    let name = if server == "cua_repl" && params["_meta"]["connector_id"] == "computer-use" {
+        if let Some(app) = params["_meta"]["tool_params"]["app"].as_str() {
+            input["app"] = json!(app);
+        }
+        "Computer Use"
+    } else {
+        "MCP"
+    };
+    Some((name, input))
+}
+
+// The JSON-RPC request must be answered on the same connection or codex blocks the turn.
 struct PendingApproval {
+    kind: ApprovalKind,
     request_id: Value,
     session_id: String,
     connection: Weak<CodexConnection>,
@@ -2494,6 +2554,17 @@ fn codex_history_items_from_reader(
     let mut items = Vec::new();
     let mut unmatched_messages = Vec::new();
     let mut turn_id = String::new();
+    // Code mode runs the model's tool calls from `exec` scripts. Codex 0.153+
+    // also records every call a script makes as its own item_completed entry,
+    // holding the command and output the live panel showed as a Bash, Edit or
+    // web search row. Once those rows are in, the script row adds nothing and
+    // is dropped. Older rollouts record only the script, so it stays.
+    let mut open_code_scripts: Vec<String> = Vec::new();
+    let mut expanded_code_scripts: HashSet<String> = HashSet::new();
+    // A command still running when its script returns reports the session it
+    // keeps running in, and completes later, often while another script polls
+    // it. Remember which script started each session.
+    let mut running_code_sessions: HashMap<String, String> = HashMap::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -2515,13 +2586,49 @@ fn codex_history_items_from_reader(
             let next_turn = payload.get("turn_id").and_then(Value::as_str).unwrap_or("");
             if next_turn != turn_id || payload_type == Some("task_started") {
                 unmatched_messages.clear();
+                open_code_scripts.clear();
                 turn_id = next_turn.to_string();
             }
         }
 
         match entry_type {
             Some("event_msg") => match payload.get("type").and_then(Value::as_str) {
-                Some("task_complete" | "turn_aborted") => unmatched_messages.clear(),
+                Some("task_complete" | "turn_aborted") => {
+                    unmatched_messages.clear();
+                    open_code_scripts.clear();
+                }
+                Some("item_completed") => {
+                    let Some(item) = payload.get("item") else {
+                        continue;
+                    };
+                    let Some(mut tool_call) =
+                        history_tool_call_from_completed_item(session_id, item, timestamp)
+                    else {
+                        continue;
+                    };
+                    // Outside code mode the item shares its call's id, and fills
+                    // in the row that call already holds.
+                    let id = tool_call["id"].as_str().unwrap_or_default();
+                    if let Some(index) = history_item_index(&items, id) {
+                        merge_history_tool_call(&mut items[index], tool_call);
+                        continue;
+                    }
+                    expanded_code_scripts.extend(open_code_scripts.iter().cloned());
+                    // A command that outlived its script goes where it started,
+                    // which is where the live panel showed it.
+                    let started_by = history_process_id(item)
+                        .and_then(|process| running_code_sessions.remove(&process))
+                        .and_then(|script| {
+                            history_item_index(&items, &script).map(|index| (script, index))
+                        });
+                    if let Some((script, index)) = started_by {
+                        tool_call["timestamp"] = items[index]["timestamp"].clone();
+                        items.insert(index + 1, tool_call);
+                        expanded_code_scripts.insert(script);
+                    } else {
+                        items.push(tool_call);
+                    }
+                }
                 Some("user_message" | "agent_message") => {
                     let role = if payload_type == Some("user_message") {
                         "user"
@@ -2691,6 +2798,9 @@ fn codex_history_items_from_reader(
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or("Tool");
+                        if name == "exec" && payload_type == Some("custom_tool_call") {
+                            open_code_scripts.push(call_id.to_string());
+                        }
                         if name == "apply_patch"
                             && items.iter().any(|item| {
                                 item["id"] == call_id
@@ -2716,7 +2826,23 @@ fn codex_history_items_from_reader(
                 Some("function_call_output" | "custom_tool_call_output") => {
                     if let Some(call_id) = payload.get("call_id").and_then(Value::as_str) {
                         let text = text_from_value(payload.get("output").unwrap_or(&Value::Null));
-                        let mut updates = json!({ "status": "completed" });
+                        if let Some(open) = open_code_scripts.iter().position(|id| id == call_id) {
+                            open_code_scripts.remove(open);
+                            for session in history_running_session_ids(&text) {
+                                running_code_sessions
+                                    .entry(session)
+                                    .or_insert_with(|| call_id.to_string());
+                            }
+                        }
+                        // The output only says the call returned. An item that
+                        // completed before it may already have seen it fail.
+                        let failed = history_item_index(&items, call_id)
+                            .is_some_and(|index| items[index]["status"] == "error");
+                        let mut updates = if failed {
+                            json!({})
+                        } else {
+                            json!({ "status": "completed" })
+                        };
                         // An image output is a bare image block with no text in
                         // it, and image_generation_end has already recorded the
                         // real result — writing the empty string back over it
@@ -2732,6 +2858,13 @@ fn codex_history_items_from_reader(
             _ => {}
         }
     }
+    items.retain(|item| {
+        item["toolName"] != "exec"
+            || !item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| expanded_code_scripts.contains(id))
+    });
     Ok(items)
 }
 
@@ -2778,6 +2911,148 @@ fn update_history_tool_call(items: &mut Vec<Value>, tool_id: &str, updates: Valu
         }
         items.push(tool_call);
     }
+}
+
+fn history_item_index(items: &[Value], id: &str) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| item.get("id").and_then(Value::as_str) == Some(id))
+}
+
+// Fill in a row history already holds, keeping its place and start time.
+fn merge_history_tool_call(existing: &mut Value, update: Value) {
+    let (Some(existing), Value::Object(update)) = (existing.as_object_mut(), update) else {
+        return;
+    };
+    for (key, value) in update {
+        if key != "timestamp" && !value.is_null() {
+            existing.insert(key, value);
+        }
+    }
+}
+
+// Codex 0.153+ records each tool call as an item_completed entry, in the same
+// shape whether the model made the call itself or a code-mode script made it.
+// Map the kinds the live panel renders onto the rows it renders them as.
+fn history_tool_call_from_completed_item(
+    session_id: &str,
+    item: &Value,
+    timestamp: u128,
+) -> Option<Value> {
+    let id = first_str(item, &["id"])?;
+    let (tool_name, input, result) = match item_type(item)? {
+        "CommandExecution" => (
+            "Bash".to_string(),
+            json!({ "command": history_command_from_event(item) }),
+            history_event_result(item),
+        ),
+        "FileChange" => (
+            "Edit".to_string(),
+            file_change_input(item.get("changes").unwrap_or(&Value::Null)),
+            history_event_result(item),
+        ),
+        "McpToolCall" => (
+            match (first_str(item, &["server"]), first_str(item, &["tool"])) {
+                (Some(server), Some(tool)) => format!("{server}/{tool}"),
+                (_, Some(tool)) => tool.to_string(),
+                _ => "MCP".to_string(),
+            },
+            item.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            item.get("result")
+                .or_else(|| item.get("error"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        ),
+        "WebSearch" => ("WebSearch".to_string(), web_search_input(item), Value::Null),
+        "ImageView" => (
+            "image_view".to_string(),
+            json!({
+                "path": first_str(item, &["path"])
+                    .map(native_path_from_file_uri)
+                    .unwrap_or_default(),
+            }),
+            Value::Null,
+        ),
+        "Extension" => match first_str(item, &["kind"])? {
+            "web.search" => ("WebSearch".to_string(), web_search_input(item), Value::Null),
+            "clock.sleep" => (
+                "sleep".to_string(),
+                json!({ "durationMs": item.get("durationMs") }),
+                Value::Null,
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(json!({
+        "id": id,
+        "sessionId": session_id,
+        "toolName": tool_name,
+        "input": input,
+        "status": history_status_from_event(item),
+        "result": result,
+        "timestamp": timestamp,
+    }))
+}
+
+// Every command gets a unified exec process id. One still running when its call
+// returns reports the same number as the session_id to poll it with.
+fn history_process_id(item: &Value) -> Option<String> {
+    match item.get("process_id")? {
+        Value::String(id) if !id.is_empty() => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+// Code mode prints what each call returned as JSON, which for a command still
+// running when the call yielded includes the session it keeps running in.
+fn history_running_session_ids(text: &str) -> Vec<String> {
+    const KEY: &str = "\"session_id\":";
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(KEY) {
+        rest = rest[index + KEY.len()..].trim_start();
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            ids.push(rest[..digits].to_string());
+        }
+    }
+    ids
+}
+
+// Rollouts store some paths as file URIs (file:///D:/dir/a%20b.png) where the
+// live protocol hands over the plain path. Show the plain path either way.
+fn native_path_from_file_uri(value: &str) -> String {
+    let Some(path) = value.strip_prefix("file://") else {
+        return value.to_string();
+    };
+    let path = percent_decode(path);
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        return path[1..].replace('/', "\\");
+    }
+    path
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = bytes
+            .get(index + 1..index + 3)
+            .filter(|hex| bytes[index] == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        if let Some(byte) = escaped {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn history_tool_name(name: &str) -> String {
@@ -6527,17 +6802,18 @@ impl CodexAppServerState {
         Ok(json!({ "ok": true }))
     }
 
-    pub fn stop_session(&self, session_id: String) -> Value {
+    pub fn stop_session(&self, app: &HostContext, session_id: String) -> Value {
         let turn_operation_lock = self.turn_operation_lock(&session_id);
         let turn_operation_guard = turn_operation_lock
             .lock()
             .expect("codex turn operation lock");
-        let removed = self
-            .inner
-            .sessions
-            .lock()
-            .expect("codex sessions lock")
-            .remove(&session_id);
+        // A shared app-server survives closing this panel. Finish any request
+        // already being dispatched before we remove its owner and dismiss it.
+        let removed = {
+            let _notifications = self.inner.notification_lock.lock().expect("codex notification lock");
+            self.inner.sessions.lock().expect("codex sessions lock").remove(&session_id)
+        };
+        self.cancel_pending_approvals(app, &session_id);
         let result = if let Some(mut session) = removed {
             cleanup_session_temp_images(&mut session);
             if let Some(thread_id) = session.thread_id {
@@ -6583,8 +6859,10 @@ impl CodexAppServerState {
             )
         };
         if let Some(thread_id) = thread_id {
+            let _notifications = self.inner.notification_lock.lock().expect("codex notification lock");
             self.remove_thread_owner_if_session(&thread_id, &session_id);
         }
+        self.cancel_pending_approvals(app, &session_id);
         let connection = self.ensure_session_connection(app, &session_id).map_err(bridge_error)?;
         let response = connection
             .request_logged(
@@ -7056,8 +7334,7 @@ impl CodexAppServerState {
         Ok(json!(true))
     }
 
-    // Server->client approval request (item/commandExecution/requestApproval or
-    // item/fileChange/requestApproval): surface it to the renderer through the
+    // Surface server->client approval requests to the renderer through the
     // existing claude:permission-request event shape and remember the JSON-RPC
     // request id so resolve_permission() can answer codex later.
     fn handle_approval_request(
@@ -7068,13 +7345,27 @@ impl CodexAppServerState {
         method: &str,
         params: Value,
     ) {
-        let Some(session_id) = self.session_id_for_notification(&params) else {
+        let kind = if method == MCP_ELICITATION {
+            ApprovalKind::McpConfirmation
+        } else {
+            ApprovalKind::Tool
+        };
+        let session_id = if kind == ApprovalKind::McpConfirmation {
+            // Never use the single-tab fallback to grant access to a different thread.
+            thread_id_from_params(&params).and_then(|thread| {
+                self.inner.thread_to_session.lock().expect("codex thread map lock")
+                    .get(&thread).cloned()
+            })
+        } else {
+            self.session_id_for_notification(&params)
+        };
+        let Some(session_id) = session_id else {
             log_codex_global(
                 app,
                 format!("approval request {method} has no session mapping; declining"),
             );
             if let Some(connection) = connection.upgrade() {
-                let _ = connection.send_response(request_id, json!({ "decision": "decline" }));
+                let _ = connection.send_response(request_id, kind.response("decline"));
             }
             return;
         };
@@ -7098,18 +7389,26 @@ impl CodexAppServerState {
                 ),
             );
             if let Some(connection) = connection.upgrade() {
-                let _ = connection.send_response(request_id, json!({ "decision": "cancel" }));
+                let _ = connection.send_response(request_id, kind.response("cancel"));
             }
             return;
         }
+        // JSON-RPC ids can repeat across independent app-server processes.
+        static NEXT_APPROVAL_ID: AtomicU64 = AtomicU64::new(1);
         let tool_use_id = format!(
             "codex-approval-{}",
-            match &request_id {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            }
+            NEXT_APPROVAL_ID.fetch_add(1, Ordering::Relaxed)
         );
-        let (tool_name, input) = if method == "item/fileChange/requestApproval" {
+        let (tool_name, input) = if kind == ApprovalKind::McpConfirmation {
+            let Some(prompt) = mcp_confirmation(&params) else {
+                log_codex(app, &session_id, "declining unsupported MCP elicitation");
+                if let Some(connection) = connection.upgrade() {
+                    let _ = connection.send_response(request_id, kind.response("decline"));
+                }
+                return;
+            };
+            prompt
+        } else if method == "item/fileChange/requestApproval" {
             let saved_input = params
                 .get("itemId")
                 .and_then(Value::as_str)
@@ -7145,15 +7444,15 @@ impl CodexAppServerState {
             }
             ("Bash", Value::Object(input))
         };
-        // Full params in debug builds: shows networkApprovalContext /
-        // proposedNetworkPolicyAmendments / availableDecisions in real traffic.
-        log_codex(
-            app,
-            &session_id,
-            format!("approval request {method} params={params}"),
-        );
+        if kind == ApprovalKind::Tool {
+            log_codex(app, &session_id, format!("approval request {method} params={params}"));
+        }
+        let reason_key = match kind {
+            ApprovalKind::McpConfirmation => "message",
+            ApprovalKind::Tool => "reason",
+        };
         let decision_reason = params
-            .get("reason")
+            .get(reason_key)
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| {
@@ -7179,6 +7478,7 @@ impl CodexAppServerState {
             .insert(
                 tool_use_id.clone(),
                 PendingApproval {
+                    kind,
                     request_id,
                     session_id: session_id.clone(),
                     connection: connection.clone(),
@@ -7235,29 +7535,13 @@ impl CodexAppServerState {
             );
             return Ok(json!(false));
         };
-        let behavior = result
-            .get("behavior")
-            .and_then(Value::as_str)
-            .unwrap_or("deny");
-        let decision = if behavior == "allow" {
-            if result
-                .get("dontAskAgain")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "acceptForSession"
-            } else {
-                "accept"
-            }
-        } else {
-            "decline"
-        };
+        let decision = pending.kind.decision(result);
         let connection = pending
             .connection
             .upgrade()
             .ok_or_else(|| bridge_error("Codex app-server connection closed"))?;
         connection
-            .send_response(pending.request_id, json!({ "decision": decision }))
+            .send_response(pending.request_id, pending.kind.response(decision))
             .map_err(bridge_error)?;
         log_codex(
             app,
@@ -7304,7 +7588,7 @@ impl CodexAppServerState {
             );
             if let Some(connection) = pending.connection.upgrade() {
                 let _ =
-                    connection.send_response(pending.request_id, json!({ "decision": "cancel" }));
+                    connection.send_response(pending.request_id, pending.kind.response("cancel"));
             }
             emit(
                 app,
@@ -7423,7 +7707,7 @@ fn handle_server_request(
     params: Value,
 ) {
     match method {
-        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | MCP_ELICITATION => {
             state.handle_approval_request(app, connection, request_id, method, params);
         }
         _ => {
@@ -9416,6 +9700,7 @@ mod tests {
             session.assistant_text = "new turn output".into();
         }
         state.inner.pending_approvals.lock().unwrap().insert("new-approval".into(), PendingApproval {
+            kind: ApprovalKind::Tool,
             request_id: json!(42),
             session_id: "session-1".into(),
             connection: Weak::new(),
@@ -10229,6 +10514,95 @@ mod tests {
     }
 
     #[test]
+    fn codex_history_loader_replaces_code_mode_scripts_with_their_tool_calls() {
+        // Codex 0.153+ records every call an exec script makes as an
+        // item_completed entry. The build outlives the script that started it
+        // and completes while a second script polls it.
+        let content = r#"
+{"timestamp":"2026-10-03T00:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-10-03T00:00:01Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-1","input":"await Promise.allSettled([tools.exec_command({cmd:\"git status\"}), tools.web__run({search_query:[{q:\"codex rollout\"}]})])"}}
+{"timestamp":"2026-10-03T00:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-1","process_id":"101","command":["pwsh.exe","-Command","git status"],"status":"completed","aggregated_output":"clean","exit_code":0}}}
+{"timestamp":"2026-10-03T00:00:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Extension","kind":"web.search","id":"exec-2","query":"codex rollout","action":{"type":"search","query":"codex rollout"}}}}
+{"timestamp":"2026-10-03T00:00:04Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-1","output":[{"type":"input_text","text":"Script completed"}]}}
+{"timestamp":"2026-10-03T00:00:05Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-2","input":"await tools.apply_patch(\"*** Begin Patch\\n*** Add File: notes.txt\\n+hi\\n*** End Patch\"); text(await tools.exec_command({cmd:\"exit 1\"}))"}}
+{"timestamp":"2026-10-03T00:00:06Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"exec-3","changes":{"notes.txt":{"type":"add","content":"hi\n"}},"status":"completed","stdout":"Success. Updated the following files:\nA notes.txt\n"}}}
+{"timestamp":"2026-10-03T00:00:07Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-4","process_id":"102","command":["pwsh.exe","-Command","exit 1"],"status":"failed","aggregated_output":"","exit_code":1}}}
+{"timestamp":"2026-10-03T00:00:08Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-2","output":"Script failed"}}
+{"timestamp":"2026-10-03T00:00:09Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-3","input":"await tools.view_image({path:\"console.png\"})"}}
+{"timestamp":"2026-10-03T00:00:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"exec-5","path":"file:///D:/VMs/test%20vm/console.png"}}}
+{"timestamp":"2026-10-03T00:00:11Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-3","output":"Script completed"}}
+{"timestamp":"2026-10-03T00:00:12Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-4","input":"text(await tools.exec_command({cmd:\"cargo build\",yield_time_ms:1000}))"}}
+{"timestamp":"2026-10-03T00:00:13Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-4","output":[{"type":"input_text","text":"Script completed\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"a1\",\"session_id\":4242,\"output\":\"Compiling\"}"}]}}
+{"timestamp":"2026-10-03T00:00:14Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-5","input":"text(await tools.write_stdin({session_id:4242,chars:\"\"}))"}}
+{"timestamp":"2026-10-03T00:00:20Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"exec-6","process_id":"4242","command":["pwsh.exe","-Command","cargo build"],"status":"completed","aggregated_output":"Finished","exit_code":0}}}
+{"timestamp":"2026-10-03T00:00:21Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-5","output":"{\"session_id\":4242,\"output\":\"Finished\"}"}}
+{"timestamp":"2026-10-03T00:00:22Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script-6","input":"text(await tools.write_stdin({session_id:5151,chars:\"\"}))"}}
+{"timestamp":"2026-10-03T00:00:23Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script-6","output":"Process running"}}
+{"timestamp":"2026-10-03T00:00:24Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}
+"#;
+        let items = codex_history_items_from_content("s-1", content);
+        let ids: Vec<&str> = items.iter().map(|item| item["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec!["exec-1", "exec-2", "exec-3", "exec-4", "exec-5", "exec-6", "script-6"]
+        );
+        assert_eq!(items[0]["toolName"], "Bash");
+        assert_eq!(items[0]["input"]["command"], "git status");
+        assert_eq!(items[0]["status"], "completed");
+        assert_eq!(items[0]["result"], "clean");
+        assert_eq!(items[1]["toolName"], "WebSearch");
+        assert_eq!(items[1]["input"], json!({"query": "codex rollout"}));
+        assert_eq!(items[2]["toolName"], "Edit");
+        assert_eq!(items[2]["input"]["file_path"], "notes.txt");
+        assert_eq!(items[2]["input"]["changes"][0]["diff"], "+hi");
+        assert_eq!(items[3]["input"]["command"], "exit 1");
+        assert_eq!(items[3]["status"], "error");
+        assert_eq!(items[4]["toolName"], "image_view");
+        assert_eq!(items[4]["input"]["path"], "D:\\VMs\\test vm\\console.png");
+        // Placed where the build started, as the live panel showed it.
+        assert_eq!(items[5]["toolName"], "Bash");
+        assert_eq!(items[5]["input"]["command"], "cargo build");
+        assert_eq!(items[5]["result"], "Finished");
+        assert_eq!(items[5]["timestamp"].as_u64(), Some(1_790_985_612_000));
+        // A poll nothing else accounts for keeps its own row.
+        assert_eq!(items[6]["toolName"], "exec");
+        assert_eq!(items[6]["result"], "Process running");
+    }
+
+    #[test]
+    fn codex_history_loader_fills_direct_calls_from_their_completed_items() {
+        // Outside code mode the item_completed entry reuses the call's id.
+        let content = r#"
+{"timestamp":"2026-10-03T00:00:01Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}","call_id":"call-1"}}
+{"timestamp":"2026-10-03T00:00:05Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"call-1","process_id":"77","command":["pwsh.exe","-Command","cargo test"],"status":"failed","aggregated_output":"1 failed","exit_code":1}}}
+{"timestamp":"2026-10-03T00:00:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"Process exited with code 1\n1 failed"}}
+{"timestamp":"2026-10-03T00:00:07Z","type":"response_item","payload":{"type":"function_call","name":"sleep","arguments":"{\"duration_ms\":20000}","call_id":"call-2"}}
+{"timestamp":"2026-10-03T00:00:27Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Extension","kind":"clock.sleep","id":"call-2","durationMs":20000}}}
+{"timestamp":"2026-10-03T00:00:28Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-2","output":"Sleep completed."}}
+"#;
+        let items = codex_history_items_from_content("s-1", content);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "call-1");
+        assert_eq!(items[0]["toolName"], "Bash");
+        assert_eq!(items[0]["input"]["command"], "cargo test");
+        // The output that follows the item must not hide the failure.
+        assert_eq!(items[0]["status"], "error");
+        assert_eq!(items[0]["timestamp"].as_u64(), Some(1_790_985_601_000));
+        assert_eq!(items[1]["toolName"], "sleep");
+        assert_eq!(items[1]["input"], json!({"durationMs": 20000}));
+        assert_eq!(items[1]["status"], "completed");
+        assert_eq!(items[1]["result"], "Sleep completed.");
+    }
+
+    #[test]
+    fn codex_history_native_path_from_file_uri_decodes_rollout_paths() {
+        assert_eq!(native_path_from_file_uri("file:///D:/a%20b/c.png"), "D:\\a b\\c.png");
+        assert_eq!(native_path_from_file_uri("file:///tmp/%E5%9C%96.png"), "/tmp/圖.png");
+        assert_eq!(native_path_from_file_uri("file:///tmp/100%.png"), "/tmp/100%.png");
+        assert_eq!(native_path_from_file_uri("C:\\plain.png"), "C:\\plain.png");
+    }
+
+    #[test]
     fn codex_history_loader_pairs_formats_without_losing_repeated_messages() {
         let content = r#"
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
@@ -10785,6 +11159,117 @@ invalid json
         state.terminate_runtime();
     }
 
+    fn chrome_approval() -> Value {
+        json!({
+            "threadId": "thread-1", "turnId": null, "serverName": "cua_repl",
+            "mode": "form", "message": "Allow Codex to use chrome?",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "connector_id": "computer-use", "persist": ["session", "always"],
+                "tool_params": { "app": "chrome", "private": "not for display" }
+            }
+        })
+    }
+
+    #[test]
+    fn mcp_elicitation_only_surfaces_confirmation_prompts() {
+        let params = chrome_approval();
+        let (title, input) = mcp_confirmation(&params).unwrap();
+        assert_eq!(title, "Computer Use");
+        assert_eq!(input, json!({"mcpServer": "cua_repl", "app": "chrome"}));
+        for (field, value) in [
+            ("mode", json!("url")),
+            ("mode", json!("openai/userVerification")),
+            ("message", json!("   ")),
+            ("requestedSchema", Value::Null),
+            ("requestedSchema", json!({"type":"object", "properties":{"code":{"type":"string"}}})),
+        ] {
+            let mut invalid = params.clone();
+            invalid[field] = value;
+            assert!(mcp_confirmation(&invalid).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn mcp_elicitation_uses_action_without_granting_persistent_access() {
+        let mcp = ApprovalKind::McpConfirmation;
+        let tool = ApprovalKind::Tool;
+        let allow = json!({"behavior":"allow","dontAskAgain":true,"updatedInput":{"persist":"always"}});
+        assert_eq!(mcp.response(mcp.decision(&allow)), json!({"action":"accept","content":{},"_meta":null}));
+        assert_eq!(tool.response(tool.decision(&allow)), json!({"decision":"acceptForSession"}));
+        for (result, action) in [
+            (json!({"behavior":"deny"}), "decline"),
+            (json!({"behavior":"cancel"}), "cancel"),
+            (json!({}), "decline"),
+        ] {
+            assert_eq!(mcp.response(mcp.decision(&result)), json!({"action":action,"content":null,"_meta":null}));
+        }
+        assert_eq!(tool.response("cancel"), json!({"decision":"cancel"}));
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn mcp_elicitation_drops_stale_requests_and_cancels_on_close() {
+        for (field, value, should_prompt) in [
+            ("threadId", json!("other-thread"), false),
+            ("turnId", json!("old-turn"), false),
+            ("mode", json!("url"), false),
+            ("turnId", json!("turn-1"), true),
+        ] {
+            let (app, events) = session_sync_test_host();
+            let state = CodexAppServerState::default();
+            let id = "session-1";
+            state.inner.sessions.lock().unwrap().insert(id.into(), test_codex_session());
+            state.inner.thread_to_session.lock().unwrap().insert("thread-1".into(), id.into());
+            let connection = reload_test_connection();
+            let mut params = chrome_approval();
+            params[field] = value;
+            handle_server_request(
+                &app, &state, &Arc::downgrade(&connection), json!(7), MCP_ELICITATION, params,
+            );
+            assert_eq!(state.pending_approval_data(id).is_some(), should_prompt);
+            state.stop_session(&app, id.into());
+            assert!(state.pending_approval_data(id).is_none());
+            let dismissed = events.lock().unwrap().iter().any(|(topic, _)|
+                topic == "claude:permission-resolved"
+            );
+            assert_eq!(dismissed, should_prompt);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn mcp_elicitation_round_trips_through_the_session_permission_card() {
+        let (app, events) = session_sync_test_host();
+        let state = CodexAppServerState::default();
+        let id = "session-1";
+        state.inner.sessions.lock().unwrap().insert(id.into(), test_codex_session());
+        state.inner.thread_to_session.lock().unwrap().insert("thread-1".into(), id.into());
+        let connection = reload_test_connection();
+        *state.inner.connection.lock().unwrap() = Some(connection.clone());
+        let request = |params: Value| {
+            handle_server_message(
+                &app, &state, &connection.pending, &Arc::downgrade(&connection),
+                json!({"method": MCP_ELICITATION, "id": "rpc-1", "params": params}),
+            );
+        };
+        request(chrome_approval());
+        let card = state.get_session_state(id).unwrap()["pendingPermission"].clone();
+        assert_eq!(card["decisionReason"], "Allow Codex to use chrome?");
+        assert!(events.lock().unwrap().iter().any(|(topic, payload)|
+            topic == "claude:permission-request" && payload["sessionId"] == id && payload["data"] == card
+        ));
+        let key = card["toolUseId"].as_str().unwrap();
+        let allow = json!({"behavior":"allow"});
+        assert!(state.resolve_permission(&app, "other", key, &allow).is_err());
+        assert_eq!(state.resolve_permission(&app, id, key, &allow).unwrap(), true);
+        assert!(state.pending_approval_data(id).is_none());
+        assert!(events.lock().unwrap().iter().any(|(topic, payload)|
+            topic == "claude:permission-resolved" && payload["toolUseId"] == key
+        ));
+        assert_eq!(state.resolve_permission(&app, id, key, &allow).unwrap(), false);
+    }
+
     // claude:permission-request is announced once and never repeated, so a
     // panel that was not mounted at that instant could never learn the turn is
     // blocked on it. Session state is the recovery path.
@@ -10819,6 +11304,7 @@ invalid json
             .insert(
                 "call-1".to_string(),
                 PendingApproval {
+                    kind: ApprovalKind::Tool,
                     request_id: json!(7),
                     session_id: "session-1".to_string(),
                     connection: Weak::new(),

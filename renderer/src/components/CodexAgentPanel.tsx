@@ -58,7 +58,7 @@ import { prepareSpecialToolResult } from './CodexAgentPanel.helpers'
 import { RemoteHistoryDetail } from './RemoteHistoryDetail'
 import { countTextLines } from '../utils/text-lines'
 import { SubagentTranscriptCache } from '../utils/subagent-transcript-cache'
-import { formatToolElapsed, toolRowLayout } from './CodexAgentPanel.helpers'
+import { codexPermissionActions, formatToolElapsed, toolRowLayout } from './CodexAgentPanel.helpers'
 import type { AutoContinueTrigger } from './CodexAgentPanel.helpers'
 import { AgentToolRow } from './AgentToolRow'
 import type { AttachedFile, AttachedImage, CodexAccountEntry, CodexAgentPanelProps, MessageItem, ModelInfo, PendingAskUser, PendingPermission, SessionMeta, SessionSummary, SlashCommandInfo } from './CodexAgentPanel.types'
@@ -482,7 +482,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const [availableCodexApprovalPolicies, setAvailableCodexApprovalPolicies] = useState<string[]>(() => [...CODEX_APPROVAL_POLICIES])
   const [pendingPermission, setPendingPermission] = useState<PendingPermission | null>(null)
   const [planFileContent, setPlanFileContent] = useState<string | null>(null)
-  const [permissionFocus, setPermissionFocus] = useState(0) // 0=Yes, 1=Yes always, 2=No, 3=custom text
+  const [permissionFocus, setPermissionFocus] = useState(0)
   const [permissionCustomText, setPermissionCustomText] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState<PendingAskUser | null>(null)
   // Single-select questions store one label (string); multi-select questions
@@ -3679,8 +3679,11 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     await host.claude.setCodexApprovalPolicy(sessionId, next)
   }, [sessionId])
 
-  const showDontAskAgain = (pendingPermission?.suggestions?.length ?? 0) > 0
-    || pendingPermission?.toolName === 'ExitPlanMode'
+  const permissionActions = useMemo(() => codexPermissionActions(pendingPermission), [pendingPermission])
+  const showDontAskAgain = permissionActions.includes('dontAskAgain')
+  const denyIndex = permissionActions.indexOf('no')
+  const customIndex = permissionActions.indexOf('custom')
+  const isMcpConfirmation = typeof pendingPermission?.input.mcpServer === 'string'
 
   const dontAskAgainLabel = useMemo(() => {
     if (!pendingPermission?.suggestions?.length) return t('claude.yesDontAskAgain')
@@ -3695,17 +3698,15 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
     return t('claude.yesDontAskAgain')
   }, [pendingPermission, t])
 
-  const PERMISSION_OPTION_COUNT = showDontAskAgain ? 4 : 3
-
-  const handlePermissionSelect = useCallback((index?: number) => {
+  const handlePermissionSelect = useCallback((index?: number | 'cancel') => {
     if (!pendingPermission) return
-    const choice = index ?? permissionFocus
-    // Map index to action based on whether "don't ask again" is shown
-    // With don't-ask-again:    0=Yes, 1=Don't ask again, 2=No, 3=Custom
-    // Without don't-ask-again: 0=Yes, 1=No, 2=Custom
-    const action = showDontAskAgain
-      ? (['yes', 'dontAskAgain', 'no', 'custom'] as const)[choice]
-      : (['yes', 'no', 'custom'] as const)[choice]
+    if (index === 'cancel' && isMcpConfirmation) {
+      host.claude.resolvePermission(sessionId, pendingPermission.toolUseId, { behavior: 'cancel' })
+      setPendingPermission(null)
+      return
+    }
+    const choice = index === 'cancel' ? denyIndex : index ?? permissionFocus
+    const action = permissionActions[choice]
 
     if (action === 'yes') {
       host.claude.resolvePermission(sessionId, pendingPermission.toolUseId, {
@@ -3758,7 +3759,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       setPendingPermission(null)
       setPermissionCustomText('')
     }
-  }, [sessionId, pendingPermission, permissionFocus, permissionCustomText, showDontAskAgain])
+  }, [sessionId, pendingPermission, permissionFocus, permissionCustomText, permissionActions, isMcpConfirmation, denyIndex])
 
   // The sidebar bell can approve this session's pending permission without
   // switching to the workspace first. Only plain "yes" — anything else still
@@ -3795,12 +3796,12 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
 
   const permissionCustomRef = useRef<HTMLInputElement>(null)
 
-  // Auto-focus custom text input when option 3 is selected
+  // The custom text option moves when a persistent approval is available.
   useEffect(() => {
-    if (permissionFocus === 3 && permissionCustomRef.current) {
+    if (permissionFocus === customIndex && permissionCustomRef.current) {
       permissionCustomRef.current.focus()
     }
-  }, [permissionFocus])
+  }, [permissionFocus, customIndex])
 
   // Global keyboard listener. Activation is handled by the lightweight
   // controller so workspace switches do not re-render the message history.
@@ -3859,7 +3860,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         if (pendingPermission) {
           e.preventDefault()
-          handlePermissionSelect(2) // Deny
+          handlePermissionSelect('cancel')
           return
         }
         {
@@ -3882,15 +3883,15 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       }
       if (pendingPermission) {
         // If typing in custom text input, only handle Enter/Escape/ArrowUp
-        if (permissionFocus === 3) {
+        if (permissionFocus === customIndex) {
           if (e.key === 'Enter') {
             e.preventDefault()
-            handlePermissionSelect(3)
+            handlePermissionSelect(customIndex)
             return
           }
           if (e.key === 'ArrowUp') {
             e.preventDefault()
-            setPermissionFocus(2)
+            setPermissionFocus(denyIndex)
             return
           }
           return // let other keys go to the input
@@ -3907,7 +3908,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         if (e.key === 'ArrowDown' || e.key === 'Tab') {
           e.preventDefault()
-          setPermissionFocus(prev => Math.min(PERMISSION_OPTION_COUNT - 1, prev + 1))
+          setPermissionFocus(prev => Math.min(permissionActions.length - 1, prev + 1))
           return
         }
         if (e.key === 'Enter') {
@@ -3917,12 +3918,12 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         }
         // Legacy shortcuts
         if (e.key === 'y' || e.key === 'Y') { e.preventDefault(); handlePermissionSelect(0); return }
-        if (e.key === 'n' || e.key === 'N') { e.preventDefault(); handlePermissionSelect(2); return }
+        if (e.key === 'n' || e.key === 'N') { e.preventDefault(); handlePermissionSelect(denyIndex); return }
       }
     }
     window.addEventListener('keydown', handleGlobalKeyDown)
     return () => window.removeEventListener('keydown', handleGlobalKeyDown)
-  }, [isStreaming, handleStop, pendingPermission, permissionFocus, handlePermissionSelect, showResumeList, showModelList, taskModal, contentModal, showFilePicker, filePickerPreview])
+  }, [isStreaming, handleStop, pendingPermission, permissionFocus, handlePermissionSelect, denyIndex, customIndex, permissionActions, showResumeList, showModelList, taskModal, contentModal, showFilePicker, filePickerPreview])
   usePanelActiveEffect(activation, bindActiveKeyboard)
 
   const handleAskUserSubmit = useCallback(() => {
@@ -5161,7 +5162,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           ref={permissionCardRef}
           tabIndex={-1}
           className={`claude-permission-card ${
-            ['Bash', 'Write', 'NotebookEdit'].includes(pendingPermission.toolName) ? 'danger'
+            isMcpConfirmation || ['Bash', 'Write', 'NotebookEdit'].includes(pendingPermission.toolName) ? 'danger'
             : ['Edit', 'TaskCreate', 'TaskUpdate'].includes(pendingPermission.toolName) ? 'warning'
             : 'safe'
           }`}
@@ -5223,17 +5224,17 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
               </div>
             )}
             <div
-              className={`claude-permission-option ${permissionFocus === (showDontAskAgain ? 2 : 1) ? 'focused' : ''}`}
-              onClick={() => handlePermissionSelect(showDontAskAgain ? 2 : 1)}
-              onMouseEnter={() => setPermissionFocus(showDontAskAgain ? 2 : 1)}
+              className={`claude-permission-option ${permissionFocus === denyIndex ? 'focused' : ''}`}
+              onClick={() => handlePermissionSelect(denyIndex)}
+              onMouseEnter={() => setPermissionFocus(denyIndex)}
             >
-              <span className="claude-permission-option-num">{showDontAskAgain ? 3 : 2}</span>
+              <span className="claude-permission-option-num">{denyIndex + 1}</span>
               <span className="claude-permission-option-label">{t('claude.no')}</span>
             </div>
-            <div
-              className={`claude-permission-option custom ${permissionFocus === (showDontAskAgain ? 3 : 2) ? 'focused' : ''}`}
-              onClick={() => { setPermissionFocus(showDontAskAgain ? 3 : 2); permissionCustomRef.current?.focus() }}
-              onMouseEnter={() => setPermissionFocus(showDontAskAgain ? 3 : 2)}
+            {customIndex >= 0 && <div
+              className={`claude-permission-option custom ${permissionFocus === customIndex ? 'focused' : ''}`}
+              onClick={() => { setPermissionFocus(customIndex); permissionCustomRef.current?.focus() }}
+              onMouseEnter={() => setPermissionFocus(customIndex)}
             >
               <input
                 ref={permissionCustomRef}
@@ -5242,9 +5243,9 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
                 placeholder={t('claude.tellAgentInstead')}
                 value={permissionCustomText}
                 onChange={e => setPermissionCustomText(e.target.value)}
-                onFocus={() => setPermissionFocus(3)}
+                onFocus={() => setPermissionFocus(customIndex)}
               />
-            </div>
+            </div>}
           </div>
           <div className="claude-permission-hint">{t('claude.escToCancel')}</div>
         </div>

@@ -1,8 +1,18 @@
 import i18next from 'i18next'
 import type { TFunction } from 'i18next'
-import type { MessageItem } from './CodexAgentPanel.types'
+import type { MessageItem, PendingPermission } from './CodexAgentPanel.types'
 import { summarizeAskUserInput } from './AskUserQuestion.helpers'
 import { countTextLines } from '../utils/text-lines'
+
+type PermissionAction = 'yes' | 'dontAskAgain' | 'no' | 'custom'
+
+export function codexPermissionActions(permission: PendingPermission | null): readonly PermissionAction[] {
+  if (typeof permission?.input.mcpServer === 'string') return ['yes', 'no']
+  if (permission?.suggestions?.length || permission?.toolName === 'ExitPlanMode') {
+    return ['yes', 'dontAskAgain', 'no', 'custom']
+  }
+  return ['yes', 'no', 'custom']
+}
 
 // ToolSearch returns a JSON array of { tool_name, type } references. Render a
 // readable one-line summary instead of dumping the raw JSON; return null (fall
@@ -74,9 +84,10 @@ export function autoContinueTurnEndKey(
   return [turnId, payload?.reason || '', result, error].join('\u001f')
 }
 
-export function toolInputSummary(_toolName: string, input: Record<string, unknown>): string {
+export function toolInputSummary(toolName: string, input: Record<string, unknown>): string {
   const askUserSummary = summarizeAskUserInput(input)
   if (askUserSummary) return askUserSummary
+  if (toolName === 'exec' && typeof input.input === 'string') return summarizeCodeModeScript(input.input)
   if (input.command) return summarizeToolCommandInput(String(input.command))
   if (input.file_path) return String(input.file_path)
   if (input.pattern) return String(input.pattern)
@@ -85,7 +96,83 @@ export function toolInputSummary(_toolName: string, input: Record<string, unknow
   if (input.prompt) return String(input.prompt).slice(0, 80)
   const keys = Object.keys(input)
   if (keys.length === 0) return ''
-  return keys.slice(0, 2).map(k => `${k}: ${String(input[k]).slice(0, 40)}`).join(', ')
+  return keys.slice(0, 2).map(k => `${k}: ${summarizeInputValue(input[k])}`).join(', ')
+}
+
+// One line per argument: whitespace folded, objects as JSON rather than
+// "[object Object]", and an ellipsis where it is cut so it does not read as a
+// broken row.
+function summarizeInputValue(value: unknown): string {
+  const text = (typeof value === 'string' ? value : JSON.stringify(value) ?? String(value))
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text
+}
+
+// Codex code mode makes its tool calls from one JavaScript `exec` script, such as
+//   text(await tools.exec_command({cmd: "git status"}))
+// History keeps the script as an `exec` row when nothing else records its calls:
+// rollouts before Codex 0.153, or a poll of a command that is still running.
+// Name the call it makes, as the live Bash or Edit row would, rather than echo
+// the start of its source.
+function summarizeCodeModeScript(script: string): string {
+  const calls = [...script.matchAll(/\btools\.([A-Za-z_$][\w$]*)\s*\(/g)]
+  if (calls.length === 0) return truncateMiddle(firstMeaningfulLine(script), 120)
+  const [first] = calls
+  const label = codeModeCallLabel(first[1], script.slice((first.index ?? 0) + first[0].length))
+  return calls.length > 1 ? `${label} +${calls.length - 1} more` : label
+}
+
+function codeModeCallLabel(tool: string, args: string): string {
+  if (tool === 'exec_command') {
+    const cmd = scriptStringProperty(args, 'cmd')
+    return cmd ? summarizeToolCommandInput(cmd) : tool
+  }
+  if (tool === 'apply_patch') {
+    // Only the first file header is needed, and a patch can be large.
+    const head = args.slice(0, 4096)
+    const patch = readScriptString(head, head.search(/\S/))
+    const file = patch ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(patch)?.[1] : undefined
+    return file ? `${tool} ${compactShellPath(file.trim())}` : tool
+  }
+  if (tool === 'write_stdin') {
+    const session = /\bsession_id["']?\s*:\s*(\d+)/.exec(args)?.[1]
+    return session ? `${tool} ${session}` : tool
+  }
+  const detail = scriptStringProperty(args, 'path') ?? scriptStringProperty(args, 'q') ?? scriptStringProperty(args, 'url')
+  return detail ? `${tool} ${truncateMiddle(detail, 100)}` : tool
+}
+
+// The string literal given for `key` in a script's object argument, such as the
+// command in {cmd: "git status"}. Null when the value is not a literal.
+function scriptStringProperty(text: string, key: string): string | null {
+  const match = new RegExp(`(?:^|[{,\\s])["']?${key}["']?\\s*:\\s*(?=["'\`])`).exec(text)
+  return match ? readScriptString(text, match.index + match[0].length) : null
+}
+
+// Decodes the JavaScript string literal that opens at text[start]. Template
+// literals come back raw, interpolations included.
+function readScriptString(text: string, start: number): string | null {
+  const quote = text[start]
+  if (quote !== '"' && quote !== "'" && quote !== '`') return null
+  let value = ''
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === quote) return value
+    if (ch !== '\\') {
+      value += ch
+      continue
+    }
+    const next = text[++i] ?? ''
+    if (next === 'n') value += '\n'
+    else if (next === 't') value += '\t'
+    else if (next === 'r') value += '\r'
+    else if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 1, i + 5))) {
+      value += String.fromCharCode(parseInt(text.slice(i + 1, i + 5), 16))
+      i += 4
+    } else value += next
+  }
+  return value
 }
 
 export function truncateMiddle(text: string, max = 220): string {
@@ -254,6 +341,9 @@ export function toolInputContent(input: Record<string, unknown>): string {
   if (input.query) return String(input.query)
   if (input.url) return String(input.url)
   if (input.prompt) return String(input.prompt)
+  // A custom tool takes one free-form string, such as a code-mode script or a
+  // patch. Show it as written, not as one escaped JSON string.
+  if (Object.keys(input).length === 1 && typeof input.input === 'string') return input.input
   return JSON.stringify(input, null, 2)
 }
 

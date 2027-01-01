@@ -2868,7 +2868,7 @@ fn invoke_rust_for_remote(
             let Some(route) = codex_for_remote_session(ctx, channel, params) else {
                 return None;
             };
-            route.map(|(codex, session_id)| codex.stop_session(session_id))
+            route.map(|(codex, session_id)| codex.stop_session(&ctx, session_id))
         }
         "claude:get-supported-models" => match codex_for_remote_catalog(ctx, channel, params) {
             Some(route) => route.map(|codex| codex.supported_models()),

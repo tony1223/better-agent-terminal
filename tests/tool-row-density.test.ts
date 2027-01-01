@@ -11,7 +11,7 @@
 // here silently doubles the height of every timeline in the app.
 
 import * as assert from 'assert'
-import { formatCompactCount, formatToolElapsed, toolRowLayout } from '../renderer/src/components/CodexAgentPanel.helpers.ts'
+import { formatCompactCount, formatToolElapsed, toolInputContent, toolInputSummary, toolRowLayout } from '../renderer/src/components/CodexAgentPanel.helpers.ts'
 
 const OUT = 'line one\nline two\nline three\nline four\nline five'
 
@@ -88,5 +88,39 @@ assert.equal(formatCompactCount(15_000_000), '15M')
 for (const n of [0, 999, 1000, 9949, 10_000, 999_999, 1_000_000, 15_000_000, 999_000_000]) {
   assert.ok(formatCompactCount(n).length <= 6, `${n} -> ${formatCompactCount(n)} is too wide`)
 }
+
+// ---- code-mode exec rows ----
+// History keeps an `exec` script row when nothing else records its calls. Its
+// header used to be the first 40 characters of source, cut off mid-token:
+// `input: text(await tools.exec_command({cmd:"$Err`.
+
+const exec = (script: string) => toolInputSummary('exec', { input: script })
+assert.equal(exec('text(await tools.exec_command({cmd:"git status --short"}))'), 'git status --short')
+assert.equal(
+  exec("text(await tools.exec_command({cmd:\"$ErrorActionPreference = 'Stop'\\nGet-VM\"}))"),
+  "$ErrorActionPreference = 'Stop'\nGet-VM",
+  'string escapes in the script are decoded',
+)
+assert.equal(
+  exec('const results = await Promise.allSettled([\n  tools.exec_command({"cmd": "git log -1"}),\n  tools.web__run({search_query: [{q: "codex"}]}),\n])'),
+  'git log -1 +1 more',
+)
+assert.equal(
+  exec('await tools.apply_patch("*** Begin Patch\\n*** Update File: renderer/src/App.tsx\\n@@\\n-a\\n+b\\n*** End Patch")'),
+  'apply_patch renderer/src/App.tsx',
+)
+assert.equal(exec('text(await tools.write_stdin({session_id:99894,chars:"","yield_time_ms":1000}))'), 'write_stdin 99894')
+assert.equal(exec('await tools.view_image({path: "shots/console.png"})'), 'view_image shots/console.png')
+assert.equal(exec('text(await tools.exec_command({cmd: command}))'), 'exec_command', 'a non-literal command still names the call')
+assert.equal(exec('\n  text(JSON.stringify({ ok: true }))\n'), 'text(JSON.stringify({ ok: true }))')
+
+// The generic fallback marks a cut and never prints "[object Object]".
+assert.equal(toolInputSummary('custom', { input: 'a'.repeat(50) }), `input: ${'a'.repeat(40)}…`)
+assert.equal(toolInputSummary('custom', { options: { depth: 1 }, note: 'two\n  lines' }), 'options: {"depth":1}, note: two lines')
+assert.equal(toolInputSummary('sleep', { durationMs: 20000 }), 'durationMs: 20000')
+
+// Expanded, a lone free-form string reads as written rather than as JSON.
+assert.equal(toolInputContent({ input: 'line one\nline two' }), 'line one\nline two')
+assert.equal(toolInputContent({ input: 'x', extra: 1 }), JSON.stringify({ input: 'x', extra: 1 }, null, 2))
 
 console.log('tool row density: passed')
