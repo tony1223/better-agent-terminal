@@ -1,0 +1,70 @@
+{
+  "panel": {
+    "opening": "Starting {{name}}",
+    "empty": "Send a message to start this conversation.",
+    "notLoaded": "The earlier conversation could not be loaded, so {{name}} started a new one.",
+    "waitingStart": "Starting {{name}}",
+    "waitingReply": "Waiting for {{name}}",
+    "placeholder": "Message {{name}}… (Enter sends, Shift+Enter starts a new line, / lists commands)",
+    "placeholderRunning": "{{name}} is working. Your next message will be queued. Press Esc to stop this turn.",
+    "placeholderClosed": "{{name}} is not running.",
+    "send": "Send",
+    "stop": "Stop the turn",
+    "showEarlier": "Show {{count}} earlier rows",
+    "thinking": "Thinking",
+    "in": "IN",
+    "out": "OUT",
+    "at": "AT",
+    "newFile": "new file",
+    "diffInPart": "Only part of this change is shown.",
+    "sending": "sending",
+    "notSent": "not sent"
+  },
+  "failure": {
+    "title": "{{name}} is not running",
+    "titleUnknown": "This agent is not available here",
+    "not_offered": "This agent is available only in local profiles.",
+    "agent_not_found": "BAT could not find {{name}}. Install the CLI and make sure it is on your PATH.",
+    "sign_in_required": "To sign in to {{name}}, run the command below in a terminal and try again.",
+    "folder_not_found": "The folder for this session could not be found.",
+    "model_not_offered": "{{name}} does not offer the selected model.",
+    "worktree_failed": "Could not prepare the Git worktree. The session did not start.",
+    "start_failed": "{{name}} could not be started.",
+    "agent_failed": "{{name}} stopped with an error.",
+    "retry": "Try again",
+    "useOwnModel": "Use the agent's own model",
+    "already_open": "This conversation is already open in another terminal."
+  },
+  "permission": {
+    "title": "{{name}} needs your permission",
+    "refuse": "Refuse and end the turn",
+    "hint": "Choose an option or press Esc to stop the turn.",
+    "waiting": "{{count}} more waiting",
+    "failed": "Could not send your decision. {{error}}",
+    "expired": "This request is no longer active."
+  },
+  "controls": {
+    "failed": "{{name}} could not apply this change. {{error}}"
+  },
+  "conversations": {
+    "open": "Conversations",
+    "openTitle": "Earlier conversations of {{name}} in this folder",
+    "title": "Earlier conversations in this folder",
+    "loading": "Loading conversations…",
+    "empty": "No earlier conversations in this folder.",
+    "failed": "Could not load conversations. {{error}}",
+    "new": "Start a new conversation",
+    "current": "Current",
+    "close": "Close",
+    "untitled": "(no title)"
+  },
+  "status": {
+    "context": "context {{used}} / {{size}}",
+    "tokens": "{{input}} in · {{output}} out"
+  },
+  "images": {
+    "remove": "Remove the image",
+    "notTaken": "{{name}} does not take images.",
+    "failed": "The image could not be read."
+  }
+}
