@@ -6,6 +6,8 @@ import { usePanelVisibleEffect, type PanelActivation } from '../utils/panel-acti
 import type { BatchedString } from '../utils/use-raf-batched-string'
 import { translateRuntimeMessage } from '../utils/runtime-status-message'
 import { LinkedText } from './PathLinker'
+import { ChatMarkdown } from './ChatMarkdown'
+import { CODEX_FILE_CITATION } from '../utils/codex-file-citation'
 import { ReasoningSummary } from './ReasoningSummary'
 
 import { persistentActivity, type PersistentState } from '../utils/codex-persistent'
@@ -169,7 +171,14 @@ export function AgentLiveOutput({ live, showThinkingMsg, reasoningCwd, onOutput 
       <div className="tl-item">
         <div className="tl-dot dot-assistant" />
         <div className="tl-content claude-message-assistant">
-          <div className="claude-markdown"><LinkedText text={streamingText} /><span className="claude-cursor">|</span></div>
+          {codex && streamingText.includes(CODEX_FILE_CITATION) ? (
+            <>
+              <ChatMarkdown text={streamingText} cwd={reasoningCwd} resolvePathLinks={false} cache={false} />
+              <span className="claude-cursor">|</span>
+            </>
+          ) : (
+            <div className="claude-markdown"><LinkedText text={streamingText} /><span className="claude-cursor">|</span></div>
+          )}
         </div>
       </div>
     )}

@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify'
 import { WeightedLruCache } from './weighted-lru-cache'
 import { renderMermaidCodeBlock } from './markdown-mermaid'
 import { parseHostFileLink, resolveChatMarkdownHref } from './markdown-preview-links'
+import { CODEX_FILE_CITATION, codexFileCitation } from './codex-file-citation'
 
 // File preview has its own renderer. Never depend on import order changing the
 // global marked singleton underneath the chat renderer and its HTML cache.
@@ -54,10 +55,15 @@ export function cleanPathLinkCandidate(raw: string): string {
 export function extractPathLinkCandidates(text: string): string[] {
   if (!text || text.length > 250_000) return []
   const withoutFenced = text.replace(/(^|\n)(`{3,}|~{3,})[\s\S]*?\n\2/g, '$1')
+  // Explicit citations already have a host path. Don't probe the same file
+  // again or turn the path inside a literal citation example into a link.
+  const candidates = withoutFenced.includes(CODEX_FILE_CITATION)
+    ? withoutFenced.replace(/:codex-file-citation\{[^}\r\n]*\}/g, '')
+    : withoutFenced
   const found = new Set<string>()
   PATH_LINK_CANDIDATE_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = PATH_LINK_CANDIDATE_RE.exec(withoutFenced)) !== null) {
+  while ((match = PATH_LINK_CANDIDATE_RE.exec(candidates)) !== null) {
     const candidate = cleanPathLinkCandidate(match[0])
     if (candidate) found.add(candidate)
     if (found.size >= 100) break
@@ -121,14 +127,17 @@ export function renderChatMarkdown(text: string, cwd: string, options: { cache?:
       if (codeBlock) return match
       if (!fileUrl) return match
       const before = str.slice(Math.max(0, offset - 2), offset)
-      if (before === '](' || before.endsWith('(')) return match
+      if (before === '](' || before.endsWith('(') || /=['"]$/.test(before)) return match
       return `[${fileUrl}](${fileUrl})`
     }
   )
   // Resolve link tokens before marked serializes/escapes HTML. Converting its
   // already-encoded href attributes with encodeURI double-encodes Chinese,
   // spaces and percent signs (e.g. %E6 -> %25E6), producing a different file.
-  const rawHtml = chatMarkdown.parse(processed, {
+  const parser = processed.includes(CODEX_FILE_CITATION)
+    ? new Marked({ renderer: { code: renderMermaidCodeBlock }, extensions: [codexFileCitation(cwd)] })
+    : chatMarkdown
+  const rawHtml = parser.parse(processed, {
     walkTokens(token) {
       // Preserve raw HTML anchors supported by the previous href rewrite.
       // Their markup is still sanitized below; ordinary code tokens are left

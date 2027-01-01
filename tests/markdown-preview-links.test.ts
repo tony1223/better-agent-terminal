@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { markdownHeadingId, resolveChatMarkdownHref, resolveMarkdownPreviewHref } from '../renderer/src/utils/markdown-preview-links'
 import { Marked } from 'marked'
-import { openChatMarkdownLink } from '../renderer/src/utils/chat-markdown'
+import { codexFileCitation } from '../renderer/src/utils/codex-file-citation'
+import { extractPathLinkCandidates, openChatMarkdownLink } from '../renderer/src/utils/chat-markdown'
 
 const source = 'C:\\workspaces\\game_bbo\\plans\\game_reconstruction_master_plan.md'
 const resolve = (href: string, filePath = source) => resolveMarkdownPreviewHref(href, filePath)
@@ -114,5 +115,37 @@ for (const invalid of ['javascript:alert(1)', 'data:text/html,hello', 'tauri://l
   assert.equal(resolveChatMarkdownHref(invalid, chatCwd), null)
 }
 assert.deepEqual(externalUrls, ['https://example.com/report'], 'local links must not use external shell opening')
+
+const citations = new Marked({ extensions: [codexFileCitation(chatCwd)] })
+const renderCitation = (text: string) => citations.parse(text) as string
+const invoice = 'C:/Users/test/Downloads/電子發票證明聯_範例_測試公司.pdf'
+const directive = ':codex-file-citation{path="' + invoice + '" purpose="output"}'
+assert.deepEqual(extractPathLinkCandidates(':codex-file-citation{path="/tmp/report.pdf" purpose="output"} src/keep.ts'), ['src/keep.ts'])
+const invoiceHTML = renderCitation('下載 ' + directive + '。')
+assert.ok(!invoiceHTML.includes(':codex-file-citation'))
+assert.ok(invoiceHTML.includes('>電子發票證明聯_範例_測試公司.pdf</a>。'))
+assert.ok(invoiceHTML.includes('data-reveal-path="' + invoice + '"'))
+openChatMarkdownLink(invoiceHTML.match(/href="([^"]+)"/)![1])
+assert.equal(events.at(-1)!.type, 'preview-file')
+assert.equal(events.at(-1)!.detail.path, invoice)
+
+const more = renderCitation(String.raw`:codex-file-citation{purpose="input" path="D:\資料 夾\報表 #1 (100%).pdf"} :codex-file-citation{path="docs/說明.md"}`)
+const moreLinks = [...more.matchAll(/href="([^"]+)"/g)]
+assert.equal(moreLinks.length, 2)
+openChatMarkdownLink(moreLinks[0][1])
+assert.equal(events.at(-1)!.detail.path, 'D:/資料 夾/報表 #1 (100%).pdf')
+openChatMarkdownLink(moreLinks[1][1])
+assert.equal(events.at(-1)!.type, 'preview-markdown')
+assert.equal(events.at(-1)!.detail.path, chatCwd + '/docs/說明.md')
+
+for (const sample of ['`' + directive + '`', '```\n' + directive + '\n```', directive.slice(0, -1),
+  ':codex-file-citation{purpose="output"}', ':codex-file-citation{path="javascript:alert(1)"}',
+  ':codex-file-citation{path="https://example.com/a.pdf"}', ':codex-file-citation{path="//server/test.pdf"}']) {
+  assert.ok(!renderCitation(sample).includes('data-reveal-path'), sample)
+}
+const quoted = renderCitation(':codex-file-citation{path="/tmp/<img src=x onerror=alert(1)>&.pdf"}')
+assert.ok(quoted.includes('&lt;img src=x onerror=alert(1)&gt;&amp;.pdf'))
+assert.ok(!quoted.includes('<img'))
+assert.deepEqual(externalUrls, ['https://example.com/report'], 'citations use the host preview only')
 
 console.log('markdown-preview-links: passed')
