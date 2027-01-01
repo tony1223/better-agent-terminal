@@ -1,4 +1,4 @@
-// agent.* — read-only host capability metadata.
+// Agent capability metadata and local ACP session controls.
 
 // The renderer-facing #[tauri::command] wrappers (and the remote-client /
 // window plumbing they use) are desktop-only; the remote dispatch calls the
@@ -54,6 +54,54 @@ pub async fn agent_list_presets(app: AppHandle, window: WebviewWindow) -> Value 
         return remote_result.unwrap_or_else(|_| agent_supported_session_presets());
     }
     agent_supported_session_presets()
+}
+
+// Keep provider discovery and controls local. Remote channels are translated to
+// dotted method names, so the colon in these sidecar methods is intentional.
+#[cfg(any(feature = "desktop", test))]
+fn acp_method(op: &str) -> Option<&'static str> {
+    match op {
+        "list" => Some("acp:agents.list"),
+        "sessions" => Some("acp:agents.sessions"),
+        "controls" => Some("acp:agents.controls"),
+        "setControl" => Some("acp:agents.setControl"),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn acp_agents(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, crate::sidecar::SidecarState>,
+    op: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let method = acp_method(&op).ok_or("Unknown ACP operation")?;
+    if is_remote_profile_window(&app, &window) {
+        return if op == "list" {
+            Ok(json!([]))
+        } else {
+            Err("ACP agents require a local profile".into())
+        };
+    }
+    let params = params.unwrap_or_else(|| json!({}));
+    if !params.is_object() {
+        return Err("Expected an ACP parameter object".into());
+    }
+    if matches!(op.as_str(), "controls" | "setControl") {
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or("Missing sessionId")?;
+        super::claude::ensure_local_agent_session_access(&app, &window, session_id)
+            .map_err(|error| error.message)?;
+    }
+    // Listing prior sessions can require starting a new CLI process.
+    super::claude::call_with_timeout_blocking(app, state, method, params, Duration::from_secs(45))
+        .await
+        .map_err(|error| error.message)
 }
 
 /// Response-time samples for the statistics page, in `[from_ms, to_ms]`.
@@ -261,6 +309,22 @@ fn agent_preset_metadata(id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_only_exposes_local_discovery_and_controls() {
+        for op in ["list", "sessions", "controls", "setControl"] {
+            assert_eq!(acp_method(op), Some(format!("acp:agents.{op}").as_str()));
+        }
+        for op in [
+            "",
+            "start",
+            "configure",
+            "acp:agents.list",
+            "claude.sendMessage",
+        ] {
+            assert_eq!(acp_method(op), None);
+        }
+    }
 
     #[test]
     fn preset_list_matches_supported_runtime_ids() {

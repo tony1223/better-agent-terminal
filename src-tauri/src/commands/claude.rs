@@ -2559,7 +2559,7 @@ fn login_success(value: &Value) -> bool {
 }
 
 #[cfg(feature = "desktop")]
-async fn call_with_timeout_blocking(
+pub(super) async fn call_with_timeout_blocking(
     app: AppHandle,
     state: State<'_, SidecarState>,
     method: &'static str,
@@ -2657,7 +2657,7 @@ fn validate_local_session_cwd(options: Option<&Value>) -> Result<(), BridgeError
 }
 
 #[cfg(feature = "desktop")]
-fn ensure_local_agent_session_access(
+pub(super) fn ensure_local_agent_session_access(
     app: &AppHandle,
     window: &WebviewWindow,
     session_id: &str,
