@@ -15,6 +15,15 @@ const freeze = (agent) => Object.freeze({
 // `homeDirs` are the places under the home directory where the installer of the program puts it;
 // a desktop app often starts without the shell's PATH.
 export const AGENTS = Object.freeze([
+  freeze({
+    id: 'agy',
+    name: 'Antigravity',
+    command: 'agy',
+    args: ['acp'],
+    signIn: 'agy login',
+    presets: ['agy-agent', 'agy-agent-worktree'],
+    homeDirs: ['.local/bin'],
+  }),
   // Some CLIs expose ACP as a nested command. Keep each argument separate
   // so no shell or renderer-supplied command string is needed.
 ])
