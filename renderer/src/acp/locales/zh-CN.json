@@ -1,0 +1,70 @@
+{
+  "panel": {
+    "opening": "正在启动 {{name}}",
+    "empty": "这段对话还没有任何内容。",
+    "notLoaded": "先前的对话无法载入，{{name}} 已开始新的对话。",
+    "waitingStart": "正在启动 {{name}}",
+    "waitingReply": "等待 {{name}} 回应",
+    "placeholder": "发消息给 {{name}}…（Enter 发送，Shift+Enter 换行，/ 列出命令）",
+    "placeholderRunning": "{{name}} 正在工作。现在发送的消息会排在下一个回答，按 Esc 可停止这一轮。",
+    "placeholderClosed": "{{name}} 没有在运行。",
+    "send": "发送",
+    "stop": "停止这一轮",
+    "showEarlier": "显示更早的 {{count}} 行",
+    "thinking": "思考中",
+    "in": "输入",
+    "out": "输出",
+    "at": "位置",
+    "newFile": "新文件",
+    "diffInPart": "这项更改只显示了一部分。",
+    "sending": "发送中",
+    "notSent": "未发送"
+  },
+  "failure": {
+    "title": "{{name}} 没有在运行",
+    "titleUnknown": "这里无法使用这个 Agent",
+    "not_offered": "此代理仅支持本地配置文件。",
+    "agent_not_found": "BAT 找不到 {{name}}。请安装 CLI，并确认其所在目录已加入 PATH。",
+    "sign_in_required": "{{name}} 在这台主机上尚未登录。请在那里的终端运行下面的命令，然后再试一次：",
+    "folder_not_found": "这个会话的文件夹不在这台主机上。",
+    "model_not_offered": "这个终端选用的模型不在 {{name}} 提供的列表里。",
+    "worktree_failed": "无法为这个会话创建 git worktree，所以没有启动任何东西。",
+    "start_failed": "无法启动 {{name}}。",
+    "agent_failed": "{{name}} 因错误而停止。",
+    "retry": "再试一次",
+    "useOwnModel": "改用 Agent 自己的模型",
+    "already_open": "此对话已在其他终端中打开。"
+  },
+  "permission": {
+    "title": "{{name}} 在继续之前先询问",
+    "refuse": "拒绝并结束这一轮",
+    "hint": "请选择一个选项，或按 Esc 停止本轮。",
+    "waiting": "还有 {{count}} 个在等待",
+    "failed": "答复没有被接受：{{error}}",
+    "expired": "此请求已失效。"
+  },
+  "controls": {
+    "failed": "{{name}} 没有接受这项更改：{{error}}"
+  },
+  "conversations": {
+    "open": "对话",
+    "openTitle": "{{name}} 在这个文件夹里先前的对话",
+    "title": "这个文件夹里先前的对话",
+    "loading": "正在读取列表…",
+    "empty": "找不到先前的对话。",
+    "failed": "无法读取列表：{{error}}",
+    "new": "开始新的对话",
+    "current": "当前显示",
+    "close": "关闭",
+    "untitled": "（没有标题）"
+  },
+  "status": {
+    "context": "context {{used}} / {{size}}",
+    "tokens": "输入 {{input}} · 输出 {{output}}"
+  },
+  "images": {
+    "remove": "移除图片",
+    "notTaken": "{{name}} 不接受图片。",
+    "failed": "无法读取这张图片。"
+  }
+}

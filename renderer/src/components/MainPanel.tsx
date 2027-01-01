@@ -4,11 +4,13 @@ import type { TerminalInstance } from '../types'
 import { TerminalPanel } from './TerminalPanel'
 import { ActivityIndicator } from './ActivityIndicator'
 import { PromptBox } from './PromptBox'
+import { isAcpAgentPreset } from '../acp/agent-presets'
 import { getAgentPreset } from '../types/agent-presets'
 import { workspaceStore } from '../stores/workspace-store'
 import { WorktreeMergedChip } from './WorktreeMergedChip'
 
 // Lazy load heavy components
+const AcpAgentPanel = lazy(() => import('../acp/AcpAgentPanel').then(m => ({ default: m.AcpAgentPanel })))
 const ClaudeAgentPanel = lazy(() => import('./ClaudeAgentPanel').then(m => ({ default: m.ClaudeAgentPanel })))
 const CodexAgentPanel = lazy(() => import('./CodexAgentPanel').then(m => ({ default: m.CodexAgentPanel })))
 const ClaudeChannelAgentPanel = lazy(() => import('./ClaudeChannelAgentPanel').then(m => ({ default: m.ClaudeChannelAgentPanel })))
@@ -35,7 +37,8 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
   const isSdkManaged = terminal.agentPreset === 'claude-code' || terminal.agentPreset === 'claude-code-v2' || terminal.agentPreset === 'claude-code-worktree' || terminal.agentPreset === 'codex-agent' || terminal.agentPreset === 'codex-agent-worktree' || terminal.agentPreset === 'codex-fugu'
   const isClaudeCli = terminal.agentPreset === 'claude-cli' || terminal.agentPreset === 'claude-cli-worktree'
   const isCodexAgent = terminal.agentPreset === 'codex-agent' || terminal.agentPreset === 'codex-agent-worktree' || terminal.agentPreset === 'codex-fugu'
-  const isClaudeCode = isSdkManaged
+  const isAcpAgent = isAcpAgentPreset(terminal.agentPreset)
+  const hasAgentChat = isSdkManaged || isAcpAgent
   const hasRuntimeError = !!terminal.runtimeError
   const agentConfig = isAgent ? getAgentPreset(terminal.agentPreset!) : null
   const agentColorStyle = agentConfig
@@ -104,7 +107,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
             <span className="terminal-runtime-error-chip">Error</span>
           )}
         </div>
-        {(isClaudeCode || isClaudeChannelAgent || isClaudeCliAgent) && !isWorker && (
+        {(hasAgentChat || isClaudeChannelAgent || isClaudeCliAgent) && !isWorker && (
           <div className="msg-filter-bar" style={agentColorStyle}>
             <button
               className={`msg-filter-btn${showUserMsg ? ' active' : ''}`}
@@ -122,7 +125,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
               <span className="msg-filter-dot" style={{ background: 'var(--text-secondary)' }} />
               {t('claude.filterMessage')}
             </button>
-            {(isClaudeCode || isClaudeCliAgent) && (
+            {(hasAgentChat || isClaudeCliAgent) && (
               <>
                 <button
                   className={`msg-filter-btn${showToolMsg ? ' active' : ''}`}
@@ -149,7 +152,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
             terminalId={terminal.id}
             size="small"
           />
-          {isAgent && !isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && (
+          {isAgent && !hasAgentChat && !isClaudeChannelAgent && !isClaudeCliAgent && (
             <button
               className={`action-btn ${showPromptBox ? 'active' : ''}`}
               onClick={() => setShowPromptBox(!showPromptBox)}
@@ -218,7 +221,18 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
               showThinkingMsg={showThinkingMsg}
             />
           </Suspense>
-        ) : isClaudeCode ? (
+        ) : isAcpAgent ? (
+          <Suspense fallback={<div className="loading-panel" />}>
+            <AcpAgentPanel
+              terminal={terminal}
+              isActive={isActive}
+              showUserMsg={showUserMsg}
+              showAssistantMsg={showAssistantMsg}
+              showToolMsg={showToolMsg}
+              showThinkingMsg={showThinkingMsg}
+            />
+          </Suspense>
+        ) : hasAgentChat ? (
           <Suspense fallback={<div className="loading-panel" />}>
             {isCodexAgent ? (
               <CodexAgentPanel
@@ -269,7 +283,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
           />
         )}
       </div>
-      {!isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && showPromptBox && (
+      {!hasAgentChat && !isClaudeChannelAgent && !isClaudeCliAgent && showPromptBox && (
         <PromptBox terminalId={terminal.id} />
       )}
     </div>

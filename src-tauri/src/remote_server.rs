@@ -2356,6 +2356,20 @@ fn invoke_with_profile_context(
     invoke_sidecar_for_remote(ctx, sidecar, protocol, &channel, frame)
 }
 
+// ACP is not advertised to remote clients. Reject explicit starts before
+// registering a session, including aliases handled by the sidecar fallback.
+fn remote_acp_start(method: &str, params: &Value) -> bool {
+    matches!(
+        method,
+        "claude.startSession" | "claude.resumeSession" | "claude.clientResume"
+    ) && matches!(
+        params
+            .pointer("/options/agentPreset")
+            .and_then(Value::as_str),
+        Some("agy-agent" | "agy-agent-worktree" | "grok-agent" | "grok-agent-worktree")
+    )
+}
+
 fn invoke_sidecar_for_remote(
     ctx: &HostContext,
     sidecar: &SidecarState,
@@ -2424,6 +2438,10 @@ fn invoke_sidecar_for_remote(
         }
         return Err("Session changed during snapshot; retry sync".into());
     }
+    let method = channel_to_sidecar_method(channel);
+    if remote_acp_start(&method, &params) {
+        return Err("ACP agents require a local profile".into());
+    }
     // Ahead of the dispatch below so it covers both runtimes: Codex is served
     // natively by invoke_rust_for_remote, Claude is forwarded to the sidecar,
     // and locally both are registered by the same claude_start_session call.
@@ -2432,7 +2450,6 @@ fn invoke_sidecar_for_remote(
     if let Some(result) = invoke_rust_for_remote(ctx, channel, &params) {
         return result;
     }
-    let method = channel_to_sidecar_method(channel);
     let cfg = ctx.sidecar_spawn_config().map_err(|err| err.message)?;
     let claimed_claude_login = channel == "claude:auth-login-start";
     if claimed_claude_login {
@@ -4268,6 +4285,34 @@ mod tests {
 
         assert!(clients.lock().unwrap().is_empty());
         assert!(close.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn acp_presets_cannot_be_started_over_the_remote_bridge() {
+        for channel in [
+            "agent:start-session",
+            "claude:resume-session",
+            "claude:client-resume",
+            "claude.startSession",
+        ] {
+            let method = channel_to_sidecar_method(&canonical_remote_channel(channel));
+            for preset in [
+                "agy-agent",
+                "grok-agent",
+                "agy-agent-worktree",
+                "grok-agent-worktree",
+            ] {
+                assert!(remote_acp_start(
+                    &method,
+                    &json!({"options":{"agentPreset":preset}})
+                ));
+            }
+            assert!(!remote_acp_start(
+                &method,
+                &json!({"options":{"agentPreset":"claude-code"}})
+            ));
+            assert!(!remote_acp_start(&method, &json!({})));
+        }
     }
 
     #[test]

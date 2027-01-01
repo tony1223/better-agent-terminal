@@ -1535,6 +1535,10 @@ function createTauriHost(): BatAppAPI {
         return permissiveValueFor(`worktree.${key}`)
       },
     }),
+    acp: {
+      call: (op: 'list' | 'sessions' | 'controls' | 'setControl', params?: Record<string, unknown>) =>
+        getInvoke()<unknown>('acp_agents', { op, params: params ?? null }),
+    },
     agent: {
       getSupportedSessionTypes: () => getInvoke()<string[]>('agent_get_supported_session_types'),
       listPresets: () => getInvoke()<Array<string | Record<string, unknown>>>('agent_list_presets'),

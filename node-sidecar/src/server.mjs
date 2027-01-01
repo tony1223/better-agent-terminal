@@ -26,6 +26,7 @@
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
+import { installAcpRuntime } from './acp/install.mjs'
 import { registerHandler, handlers, dispatch, sendEvent, writeMessage, __setSendEventForTests } from './lib/protocol.mjs'
 import { initLogger, getLogPath, attachProcessHooks, __setLogPathOverrideForTests } from './lib/logger.mjs'
 import { sessions } from './lib/state.mjs'
@@ -204,5 +205,6 @@ const isMain = (() => {
 })()
 
 await loadHandlers()
+installAcpRuntime()
 
 if (isMain) main()
