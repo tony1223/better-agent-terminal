@@ -39,3 +39,20 @@ export function prepareCodexAttachments(prompt: string, files: CodexAttachment[]
     : prompt
   return { prompt: [prefix, task].filter(Boolean).join('\n\n'), audioPaths, hasVideo }
 }
+
+export function prepareCodexSteer(
+  draft: string,
+  images: readonly { dataUrl: string }[],
+  files: CodexAttachment[],
+  model: string,
+) {
+  const instruction = draft.trim().replace(/^\/steer(?:\s+|$)/, '')
+  if (!instruction && !images.length && !files.length) return null
+  const { prompt: text, audioPaths } = prepareCodexAttachments(instruction, files, model)
+  // Older hosts reject unknown fields. Keep text-only requests compatible.
+  return {
+    text,
+    ...(images.length ? { images: images.map(image => image.dataUrl) } : {}),
+    ...(audioPaths.length ? { audioPaths } : {}),
+  }
+}

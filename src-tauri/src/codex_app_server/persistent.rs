@@ -20,8 +20,23 @@ enum Control {
     Steer {
         #[serde(rename = "expectedTurnId")]
         expected_turn_id: String,
+        #[serde(default)]
         text: String,
+        #[serde(default)]
+        images: Vec<String>,
+        #[serde(default, rename = "audioPaths")]
+        audio_paths: Vec<String>,
     },
+}
+
+// The running turn owns its earlier images. Keep new uploads separate until
+// the server acknowledges this steer, including when completion races the reply.
+struct PendingSteerImages(Vec<PathBuf>);
+
+impl Drop for PendingSteerImages {
+    fn drop(&mut self) {
+        cleanup_temp_images(std::mem::take(&mut self.0));
+    }
 }
 
 #[derive(Default, Clone)]
@@ -208,39 +223,44 @@ impl CodexAppServerState {
             Control::Steer {
                 expected_turn_id,
                 text,
+                images,
+                audio_paths,
             } => {
-                let prompt = text.trim();
+                let prompt = turn_prompt(&text, &images, &audio_paths);
                 if prompt.is_empty() {
-                    return Err("Enter an instruction to steer this turn.".into());
+                    return Err("Enter an instruction or attach a file to steer this turn.".into());
                 }
-                let thread = self
-                    .inner
-                    .sessions
-                    .lock()
-                    .expect("codex sessions lock")
-                    .get(id)
-                    .ok_or("Codex session not started")?
-                    .steer_target(&expected_turn_id)?;
+                let thread = {
+                    let sessions = self.inner.sessions.lock().expect("codex sessions lock");
+                    let session = sessions.get(id).ok_or("Codex session not started")?;
+                    let thread = session.steer_target(&expected_turn_id)?;
+                    validate_audio_model(&session.model, &audio_paths)?;
+                    thread
+                };
                 // Never start/recycle a process, resume a thread, or retry as a new
                 // message when the old turn has already ended.
                 let conn = self
                     .for_session(id)
                     .live_connection()
                     .ok_or("Codex is disconnected.")?;
+                validate_audio_paths(&audio_paths)?;
+                let image_count = images.len();
+                let (input, paths) = build_turn_input(prompt, images, &audio_paths)?;
+                let mut pending = PendingSteerImages(paths);
                 let reply = conn.request_logged(
                     app,
                     id,
                     "turn/steer",
                     json!({
                         "threadId":thread, "expectedTurnId":expected_turn_id,
-                        "input":[{"type":"text","text":prompt,"text_elements":[]}]
+                        "input":input
                     }),
                     REQUEST_TIMEOUT,
                 )?;
                 if reply["turnId"] != expected_turn_id {
                     return Err("Unexpected Codex turn acknowledgement.".into());
                 }
-                let mut msg = make_user_message(id, prompt, 0, &[]);
+                let mut msg = make_user_message(id, prompt, image_count, &audio_paths);
                 msg["kind"] = json!("steer");
                 let mut sessions = self.inner.sessions.lock().expect("codex sessions lock");
                 if let Some(s) = sessions
@@ -250,6 +270,7 @@ impl CodexAppServerState {
                     push_session_item(s, msg.clone());
                     emit(app, "claude:message", id, "message", msg);
                     if s.active_turn_id.as_ref() == Some(&expected_turn_id) {
+                        s.temporary_image_paths.append(&mut pending.0);
                         s.persistent.sleep = None;
                         emit(app, "claude:status", id, "meta", s.metadata());
                     }
@@ -354,6 +375,26 @@ impl CodexAppServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unacknowledged_steer_cleans_only_its_own_uploads() {
+        let image = "data:image/png;base64,aGVsbG8=";
+        let original = data_url_to_temp_image(image).unwrap();
+        let images = vec![original.to_string_lossy().into_owned(), image.into()];
+        let prompt = turn_prompt(" ", &images, &[]);
+        assert_eq!(prompt, "Please analyze the attached image.");
+        let (input, paths) = build_turn_input(prompt, images, &[]).unwrap();
+        let pending = PendingSteerImages(paths);
+        assert_eq!(pending.0.len(), 1);
+        let upload = pending.0[0].clone();
+        assert_eq!(input[0], json!({"type":"localImage", "path":original}));
+        assert_eq!(input[1], json!({"type":"localImage", "path":upload}));
+        assert!(upload.is_file());
+        drop(pending);
+        assert!(!upload.exists());
+        assert!(original.is_file());
+        cleanup_temp_images(vec![original]);
+    }
 
     #[test]
     fn persistent_catalog_requires_visible_advertised_effort() {

@@ -156,6 +156,7 @@ Optional alternate agent backend powered by the [Codex app-server](https://devel
 - **Worktree preset** — Spawn Codex in an isolated git worktree, same as the Claude worktree flow
 - **Session resume** — JSONL transcripts under `~/.codex/sessions/` are auto-indexed; resume hits a local cache so re-opening a thread is fast even with months of history
 - **Inline plan approval** — Codex `plan` items render as approvable blocks in the panel
+- **Steer a running turn** — Paste screenshots, attach files or type an instruction, then press `Enter` or `Tab`. Attachments can be sent on their own. BAT sends images directly and supports native audio on GPT-6.3 Astra. Videos, other files and audio on other models use host file paths.
 
 ### Semantic Code Navigation (cx)
 
@@ -211,6 +212,7 @@ After installing, run `cx lang add <language>` for each language you want gramma
 | `/model` | Switch between available Claude models |
 | `/new` / `/clear` | Reset session (clear conversation, fresh start) |
 | `/abort` | Stop the current agent session immediately |
+| `/steer [instruction]` | Add text or attachments to the current Codex turn |
 | `/snippet` | Show snippets to Claude for management |
 | `/switch` | Switch between Claude accounts |
 | `/login` | Sign in to Claude (switch account) |

@@ -16,7 +16,7 @@ export interface PersistentState {
 export type TurnControl =
   | { op: 'capabilities' }
   | { op: 'configure'; model: string; limits: PersistentLimits | null }
-  | { op: 'steer'; expectedTurnId: string; text: string }
+  | { op: 'steer'; expectedTurnId: string; text: string; images?: string[]; audioPaths?: string[] }
 
 export function supportsPersistent(model: string, models: readonly string[]) {
   return models.includes(splitCodexModelSelection(model).model)

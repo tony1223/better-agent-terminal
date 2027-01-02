@@ -2117,6 +2117,21 @@ fn cleanup_session_temp_images(session: &mut CodexSession) {
     cleanup_temp_images(std::mem::take(&mut session.temporary_image_paths));
 }
 
+fn turn_prompt<'a>(text: &'a str, images: &[String], audio_paths: &[String]) -> &'a str {
+    match text.trim() {
+        "" if !audio_paths.is_empty() => "Please analyze the attached media.",
+        "" if !images.is_empty() => "Please analyze the attached image.",
+        prompt => prompt,
+    }
+}
+
+fn validate_audio_model(model: &str, paths: &[String]) -> Result<(), String> {
+    if !paths.is_empty() && codex_base_model(model) != "gpt-6.3-astra" {
+        return Err("Select GPT-6.3 Astra to send native audio.".into());
+    }
+    Ok(())
+}
+
 fn validate_audio_paths(paths: &[String]) -> Result<(), String> {
     // Match codex-rs/user-input's local media reader. Reject bad inputs here
     // instead of letting Codex silently substitute a text placeholder.
@@ -6098,13 +6113,7 @@ impl CodexAppServerState {
             return Err(bridge_error("Session is reloading; wait before sending a message"));
         }
         let image_count = images.len();
-        let prompt = if prompt.trim().is_empty() && !audio_paths.is_empty() {
-            "Please analyze the attached media.".to_string()
-        } else if prompt.trim().is_empty() && !images.is_empty() {
-            "Please analyze the attached image.".to_string()
-        } else {
-            prompt.trim().to_string()
-        };
+        let prompt = turn_prompt(&prompt, &images, &audio_paths).to_owned();
         log_codex(
             app,
             &session_id,
@@ -6194,9 +6203,9 @@ impl CodexAppServerState {
             );
             // Check the actual turn model after startup, in case it changed
             // while the client was waiting for the thread to become ready.
-            if !audio_paths.is_empty() && codex_base_model(&session.model) != "gpt-6.3-astra" {
+            if let Err(error) = validate_audio_model(&session.model, &audio_paths) {
                 cleanup_temp_images(temp_image_paths);
-                return Ok(json!({ "ok": false, "error": "Select GPT-6.3 Astra to send native audio." }));
+                return Ok(json!({ "ok": false, "error": error }));
             }
             let interrupted_turn = if let Some(turn_id) = session.active_turn_id.clone() {
                 let Some(thread_id) = session.thread_id.clone() else {
@@ -9139,6 +9148,51 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
+    }
+
+    #[test]
+    #[cfg(not(feature = "desktop"))]
+    fn steer_media_stays_with_the_acknowledged_turn() {
+        let (app, _) = session_sync_test_host();
+        let state = CodexAppServerState::default();
+        let id = "session-1";
+        let mut session = test_codex_session();
+        let image = "data:image/png;base64,aGVsbG8=";
+        let original = data_url_to_temp_image(image).unwrap();
+        session.temporary_image_paths.push(original.clone());
+        state.inner.sessions.lock().unwrap().insert(id.into(), session);
+        let audio = env::temp_dir().join(format!("bat-steer-{}.wav", std::process::id()));
+        fs::write(&audio, b"audio").unwrap();
+        let request = json!({
+            "op":"steer", "expectedTurnId":"turn-1", "images":[image], "audioPaths":[audio]
+        });
+        assert!(state.turn_control(&app, id, request.clone()).unwrap_err().contains("Astra"));
+        state.inner.sessions.lock().unwrap().get_mut(id).unwrap().model = "gpt-6.3-astra:872k".into();
+        persistent_test_reply(&state, json!({"turnId":"other"}));
+        assert!(state.turn_control(&app, id, request.clone()).is_err());
+        assert_eq!(state.session_state_for_client(id, true).unwrap()["messages"], json!([]));
+        assert!(original.is_file());
+
+        persistent_test_reply(&state, json!({"turnId":"turn-1"}));
+        state.turn_control(&app, id, request).unwrap();
+        let snapshot = state.session_state_for_client(id, true).unwrap();
+        assert_eq!(snapshot["meta"]["activeTurnId"], "turn-1");
+        assert_eq!(snapshot["isStreaming"], true);
+        assert_eq!(snapshot["messages"][0]["kind"], "steer");
+        assert_eq!(snapshot["messages"][0]["content"], format!(
+            "Please analyze the attached media.\n[1 image attached]\n[Audio: {}]",
+            audio.file_name().unwrap().to_string_lossy()
+        ));
+        let paths = state.inner.sessions.lock().unwrap()[id].temporary_image_paths.clone();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], original);
+        assert!(paths.iter().all(|p| p.is_file()));
+        handle_turn_completed(&app, &state, id, &json!({
+            "threadId":"thread-1", "turn":{"id":"turn-1","status":"completed"}
+        }));
+        assert!(paths.iter().all(|p| !p.exists()));
+        assert_eq!(fs::read(&audio).unwrap(), b"audio");
+        fs::remove_file(audio).unwrap();
     }
 
     #[test]

@@ -14,7 +14,7 @@ import { clampToolOutputText, codexPermissionActions, TOOL_OUTPUT_RENDER_LIMIT }
 import { parseGeneratedImageResult, resolveToolImage } from '../renderer/src/utils/agent-tool-image'
 import { getClaudeModelPricing } from '../renderer/src/utils/claude-model-pricing'
 import { parseLimits, parsePersistentCommand, persistentActivity, supportsPersistent } from '../renderer/src/utils/codex-persistent'
-import { codexAttachmentMode, prepareCodexAttachments } from '../renderer/src/utils/codex-attachments'
+import { codexAttachmentMode, prepareCodexAttachments, prepareCodexSteer } from '../renderer/src/utils/codex-attachments'
 
 async function main() {
   const permission = { toolUseId: 'call-1', toolName: 'Bash', input: {} }
@@ -78,6 +78,17 @@ async function main() {
   for (const ext of ['mp3', 'M4A', 'ogg']) {
     assert.equal(codexAttachmentMode({ name: 'a.' + ext, path: '/host/a.' + ext }, 'gpt-6.3-astra:272k'), 'audio')
   }
+
+  const screenshot = { dataUrl: 'data:image/png;base64,aGVsbG8=' }
+  assert.equal(prepareCodexSteer(' /steer  ', [], [], model), null)
+  assert.deepEqual(prepareCodexSteer(' /steer keep going ', [], [], model), { text: 'keep going' })
+  assert.deepEqual(prepareCodexSteer('/steer', [screenshot], [], model), { text: '', images: [screenshot.dataUrl] })
+  assert.deepEqual(prepareCodexSteer('', [], [clip], model), { text: '', audioPaths: [clip.path] })
+  assert.deepEqual(prepareCodexSteer('', [], [clip], 'gpt-6-sol'), { text: '@' + clip.path })
+  assert.deepEqual(prepareCodexSteer('', [], [movie, webm], model), { text: videoOnly.prompt })
+  assert.deepEqual(prepareCodexSteer('/steer 比對', [screenshot], [notes, movie, { ...webm, asAudio: true }], model), {
+    text: '@/host/notes.md\n@/host/movie.mp4\n\n比對', images: [screenshot.dataUrl], audioPaths: [webm.path],
+  })
 
   const source = await readFile('renderer/src/components/CodexAgentPanel.tsx', 'utf8')
   const liveSource = await readFile('renderer/src/components/AgentLiveOutput.tsx', 'utf8')
@@ -156,6 +167,7 @@ async function main() {
   assert.ok(submit.includes('if (!steerWhileRunning && autoContinueRef.current.enabled)'),
     'Adding instructions must not reset the current auto-continue budget')
   assert.ok(source.includes("op: 'steer', expectedTurnId: activeTurnId"))
+  assert.ok(source.includes('prepareCodexSteer(draft, attachedImages, attachedFiles, currentModel)'))
   assert.ok(
     source.includes("if (reply?.turnId !== activeTurnId)"),
     'Clear the draft only after the host confirms which turn it steered',

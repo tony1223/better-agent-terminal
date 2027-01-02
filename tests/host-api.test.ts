@@ -642,6 +642,8 @@ async function run() {
     assert.equal(await mod.host.claude.setModel('s-1', 'claude-opus-4-7'), true)
     const steerRequest = { op: 'steer', expectedTurnId: 'turn-1', text: 'check the tests' } as const
     assert.deepEqual(await mod.host.codex.turnControl('s-1', steerRequest), { turnId: 'turn-1' })
+    const steerMedia = { ...steerRequest, text: '', images: ['data:image/png;base64,aGVsbG8='], audioPaths: ['/host/clip.ogg'] }
+    assert.deepEqual(await mod.host.codex.turnControl('s-1', steerMedia), { turnId: 'turn-1' })
     assert.equal(await mod.host.claude.setEffort('s-1', 'high'), true)
     assert.deepEqual(await mod.host.claude.setFastMode('s-1', true), { fastMode: true, supportsFastMode: true })
     assert.equal(await mod.host.claude.resetSession('s-1'), true)
@@ -925,6 +927,7 @@ async function run() {
       { cmd: 'claude_set_codex_approval_policy', args: { sessionId: 's-1', policy: 'on-request' } },
       { cmd: 'claude_set_model', args: { sessionId: 's-1', model: 'claude-opus-4-7', autoCompactWindow: undefined } },
       { cmd: 'codex_turn_control', args: { sessionId: 's-1', request: steerRequest } },
+      { cmd: 'codex_turn_control', args: { sessionId: 's-1', request: steerMedia } },
       { cmd: 'claude_set_effort', args: { sessionId: 's-1', effort: 'high' } },
       { cmd: 'claude_set_fast_mode', args: { sessionId: 's-1', enabled: true } },
       { cmd: 'claude_reset_session', args: { sessionId: 's-1' } },

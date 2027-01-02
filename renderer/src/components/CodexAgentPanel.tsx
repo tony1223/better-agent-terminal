@@ -35,7 +35,7 @@ import { CodexPersistentLimits } from './CodexPersistentLimits'
 import { parsePersistentCommand, supportsPersistent, type PersistentLimits } from '../utils/codex-persistent'
 import { refreshCodexBlueModels, useCodexBlueModels } from '../hooks/useCodexBlueModels'
 import { CODEX_MODELS, codexBlueSuffix, DEFAULT_CODEX_MODEL, codexModelValueForRow, groupCodexModelRows, splitCodexModelSelection, type CodexModelPickerRow } from '../utils/codex-models'
-import { codexAttachmentMode, prepareCodexAttachments } from '../utils/codex-attachments'
+import { codexAttachmentMode, prepareCodexAttachments, prepareCodexSteer } from '../utils/codex-attachments'
 import { shouldNavigateInputHistoryFromTextarea } from '../utils/input-history-navigation'
 import { buildSnippetContextPrompt, parseSnippetSlashCommand, type SnippetForContext } from '../utils/snippet-command'
 import { createToolRenderCache, getOrComputeToolRender, pruneToolRenderCache } from '../utils/tool-result-cache'
@@ -499,6 +499,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const [askOtherText, setAskOtherText] = useState<Record<string, string>>({})
   const [attachedImages, setAttachedImages] = useState<AttachedImage[]>([])
   const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([])
+  const hasAttachments = attachedImages.length > 0 || attachedFiles.length > 0
   const [isDragOver, setIsDragOver] = useState(false)
   const [showResumeList, setShowResumeList] = useState(false)
   const [resumeSessions, setResumeSessions] = useState<SessionSummary[]>([])
@@ -2751,17 +2752,20 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const steerTurn = useCallback(async () => {
     if (steerPending.current) return
     const draft = inputValueRef.current
-    const text = draft.trim().replace(/^\/steer(?:\s+|$)/, '')
-    if (!activeTurnId || !text || attachedImages.length || attachedFiles.length) {
-      setEffortChangeError(!activeTurnId ? t('claude.persistent.noTurn') : t('claude.persistent.textOnly'))
+    const input = prepareCodexSteer(draft, attachedImages, attachedFiles, currentModel)
+    if (!activeTurnId || !input) {
+      setEffortChangeError(!activeTurnId ? t('claude.persistent.noTurn') : t('claude.persistent.emptySteer'))
       return
     }
     steerPending.current = true
     setSteering(true)
     setEffortChangeError('')
     try {
-      const reply = await host.codex.turnControl(sessionId, { op: 'steer', expectedTurnId: activeTurnId, text })
+      const reply = await host.codex.turnControl(sessionId, { op: 'steer', expectedTurnId: activeTurnId, ...input })
       if (reply?.turnId !== activeTurnId) throw new Error('The host did not acknowledge this instruction.')
+      // Preserve items added, reattached or switched to another mode while waiting.
+      if (attachedImages.length) setAttachedImages(items => items.filter(item => !attachedImages.includes(item)))
+      if (attachedFiles.length) setAttachedFiles(items => items.filter(item => !attachedFiles.includes(item)))
       if (inputValueRef.current === draft) {
         clearInput()
         setShowSlashMenu(false)
@@ -2772,7 +2776,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       steerPending.current = false
       setSteering(false)
     }
-  }, [sessionId, activeTurnId, attachedImages.length, attachedFiles.length, clearInput, t])
+  }, [sessionId, activeTurnId, attachedImages, attachedFiles, currentModel, clearInput, t])
 
   const handleSend = useCallback(async () => {
     const sendStart = performance.now()
@@ -3466,7 +3470,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           { name: 'switch', description: 'Switch between registered accounts', argumentHint: '<number|email>' },
           { name: 'abort', description: 'Force stop current operation immediately', argumentHint: '' },
           { name: 'persistent', description: t('claude.persistent.command'), argumentHint: '[on|off]' },
-          { name: 'steer', description: t('claude.persistent.steer'), argumentHint: '<instruction>' },
+          { name: 'steer', description: t('claude.persistent.steer'), argumentHint: '[instruction]' },
           { name: 'auto-continue', description: 'Auto-send after each completed turn', argumentHint: '[count] [prompt]' },
           { name: 'sac', description: 'Retry only after a cybersecurity flag', argumentHint: '[count] [prompt]' },
           { name: 'worker', description: 'Inspect or control worker processes', argumentHint: '<name|all> [status|start|stop|restart|reload|clear]' },
@@ -3521,6 +3525,17 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   }, [setInputValue])
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    const composing = e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229
+    const plainTab = e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+    if (activeTurnId && !composing && (plainTab || (e.key === 'Enter' && !e.shiftKey))) {
+      const draft = inputValueRef.current.trim()
+      if ((hasAttachments && draft === '/steer') ||
+        (plainTab && (draft || hasAttachments) && !/^\/(?!steer\s)/.test(draft))) {
+        e.preventDefault()
+        void steerTurn()
+        return
+      }
+    }
     // Slash command menu navigation
     if (showSlashMenu && filteredSlashCommands.length > 0) {
       if (e.key === 'ArrowDown') {
@@ -3533,9 +3548,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         setSlashMenuIndex(prev => Math.max(prev - 1, 0))
         return
       }
-      const enterDuringIME =
-        e.key === 'Enter' && (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229)
-      if (!enterDuringIME && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey))) {
+      if (!composing && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey))) {
         e.preventDefault()
         if (e.key === 'Enter' && inputValueRef.current === '/persistent') {
           setShowSlashMenu(false)
@@ -3551,20 +3564,13 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         return
       }
     }
-    if (activeTurnId && e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
-      !e.nativeEvent.isComposing && !isComposingRef.current && inputValueRef.current.trim() &&
-      !/^\/(?!steer\s)/.test(inputValueRef.current.trim())) {
-      e.preventDefault()
-      void steerTurn()
-      return
-    }
     if (e.key === 'Tab' && e.shiftKey) {
       e.preventDefault()
       handlePermissionModeCycle()
       return
     }
     // Tab with empty input + prompt suggestion → auto-fill suggestion
-    if (e.key === 'Tab' && !e.shiftKey && promptSuggestion && !inputValueRef.current.trim()) {
+    if (plainTab && !composing && promptSuggestion && !inputValueRef.current.trim()) {
       e.preventDefault()
       setInputValue(promptSuggestion)
       setPromptSuggestion(null)
@@ -3626,13 +3632,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       if (container) container.scrollTop = container.scrollHeight
       return
     }
-    if (
-      e.key === 'Enter' &&
-      !e.shiftKey &&
-      !e.nativeEvent.isComposing &&
-      !isComposingRef.current &&
-      e.keyCode !== 229
-    ) {
+    if (e.key === 'Enter' && !e.shiftKey && !composing) {
       e.preventDefault()
       if (host.debug.isDebugMode === true) {
         host.debug.log(
@@ -3641,7 +3641,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
       }
       handleSend()
     }
-  }, [handleSend, activeTurnId, steerTurn, handlePermissionModeCycle, setInputValue, showSlashMenu, filteredSlashCommands, slashMenuIndex, handleSlashSelect, promptSuggestion, isStreaming, isInterrupted, sessionId])
+  }, [handleSend, activeTurnId, steerTurn, hasAttachments, handlePermissionModeCycle, setInputValue, showSlashMenu, filteredSlashCommands, slashMenuIndex, handleSlashSelect, promptSuggestion, isStreaming, isInterrupted, sessionId])
 
   const handleModelCycle = useCallback(async () => {
     if (availableModels.length === 0 || (persistent && isStreaming)) return
@@ -4005,42 +4005,38 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   const handlePaste = useCallback(async (e: React.ClipboardEvent) => {
     const clipboard = e.clipboardData
     if (!clipboard) return
-    const files = Array.from(clipboard.files || [])
-    for (const file of files) {
-      if (file.type.startsWith('image/')) {
-        e.preventDefault()
-        const dataUrl = await readFileAsDataUrl(file)
-        addImageDataUrl(filenameForPastedImage(file), dataUrl)
-        return
+    // Read the clipboard synchronously before awaiting FileReader. Some
+    // webviews expose the same images through both files and items.
+    const files = Array.from(clipboard.files || []).filter(file => file.type.startsWith('image/'))
+    const items = Array.from(clipboard.items || []).filter(item => item.type.startsWith('image/'))
+    if (!files.length) {
+      for (const item of items) {
+        const file = item.getAsFile()
+        if (file) files.push(file)
       }
     }
-
-    const items = Array.from(clipboard.items || [])
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        e.preventDefault()
-        const file = item.getAsFile()
-        if (file) {
+    if (files.length) {
+      e.preventDefault()
+      for (const file of files.slice(0, MAX_IMAGES - attachedImages.length)) {
+        try {
           const dataUrl = await readFileAsDataUrl(file)
           addImageDataUrl(filenameForPastedImage(file), dataUrl)
-          return
+        } catch (error) {
+          setEffortChangeError(formatErrorMessage(error, 'Could not read the pasted image.'))
         }
-        if (!isRemoteConnected) {
-          const filePath = await host.clipboard.saveImage()
-          if (filePath) {
-            await addImageByPath(filePath)
-          }
-        } else {
-          window.alert('Remote sessions can only attach pasted images when the clipboard exposes image data.')
-        }
-        return
       }
+      return
+    }
+    if (isRemoteConnected && items.length) {
+      e.preventDefault()
+      window.alert('Remote sessions can only attach pasted images when the clipboard exposes image data.')
+      return
     }
 
     // Tauri/WebKit sometimes does not expose native clipboard images through
     // the DOM paste event. If there is no text to paste, ask the host clipboard
     // bridge to materialize the native image as a temp PNG and attach it.
-    if (!isRemoteConnected && !clipboard.getData('text/plain')) {
+    if (!isRemoteConnected && (items.length || !clipboard.getData('text/plain'))) {
       e.preventDefault()
       try {
         const filePath = await host.clipboard.saveImage()
@@ -4052,7 +4048,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
         )
       }
     }
-  }, [addImageByPath, addImageDataUrl, isRemoteConnected])
+  }, [addImageByPath, addImageDataUrl, attachedImages.length, isRemoteConnected])
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault()
@@ -5696,7 +5692,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
           disabled={false}
           rows={2}
         />
-        {(attachedImages.length > 0 || attachedFiles.length > 0) && (
+        {hasAttachments && (
           <div className="claude-attachments">
             {attachedImages.map(img => (
               <div key={img.path} className="claude-attachment">
