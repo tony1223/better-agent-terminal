@@ -74,11 +74,12 @@ async function run() {
         assert.equal(pre, stable)
       }
     })
-    test('stable: updater tarball staged under stable fixed name', () => {
+    test('stable: both channels reference the same versioned, immutable tarball', () => {
       const staged = readdirSync(out).filter(f => f.endsWith('.tar.gz'))
-      assert.deepEqual(staged, ['bat-updater-stable-lightweight-linux-x86_64.AppImage.tar.gz'])
+      assert.equal(staged.length, 1)
+      assert.match(staged[0], /^bat-updater-stable-lightweight-linux-x86_64-v9\.9\.9-[a-f0-9]{64}\.AppImage\.tar\.gz$/)
       const manifest = JSON.parse(readFileSync(join(out, 'latest-pre-lightweight.json'), 'utf8'))
-      assert.match(manifest.platforms['linux-x86_64'].url, /bat-updater-stable-lightweight/)
+      assert.ok(manifest.platforms['linux-x86_64'].url.endsWith('/' + staged[0]))
     })
     rmSync(root, { recursive: true, force: true })
   }

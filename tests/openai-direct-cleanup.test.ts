@@ -31,14 +31,9 @@ async function main() {
     false,
     'OpenAI Direct preset must not be visible',
   )
-  const debugPreset = {
-    id: 'debug-only-test',
-    name: 'Debug Only Test',
-    icon: '*',
-    color: '#999999',
-    debug: true,
-  }
-  AGENT_PRESETS.push(debugPreset)
+  // The shared registry is immutable. Exercise an actual debug-only preset.
+  const debugPreset = AGENT_PRESETS.find(preset => preset.debug && !preset.hidden)
+  assert.ok(debugPreset, 'the registry must include a visible-in-debug preset for this check')
   try {
     ;((globalThis as { window?: { batAppAPI?: unknown } }).window ??= {}).batAppAPI = {
       debug: { isDebugMode: false },
@@ -55,7 +50,6 @@ async function main() {
       'debug-only presets should use window.batAppAPI.debug.isDebugMode',
     )
   } finally {
-    AGENT_PRESETS.pop()
     delete (globalThis as { window?: { batAppAPI?: unknown } }).window?.batAppAPI
   }
 

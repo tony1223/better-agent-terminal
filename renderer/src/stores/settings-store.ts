@@ -5,6 +5,7 @@ import { getAgentPreset } from '../types/agent-presets'
 import { CODEX_EFFORT_LEVELS, FONT_OPTIONS, COLOR_PRESETS, AGENT_COMMAND_OPTIONS, STATUSLINE_ITEMS } from '../types'
 import { CLAUDE_BUILTIN_MODELS, CLAUDE_OPUS_47_1M_PRESET, normalizeClaudeModelSelection } from '../utils/claude-model-presets'
 import { CODEX_MODELS } from '../utils/codex-models'
+import { canDisableProvider, getDefaultPreset, isProviderEnabled, resolvePresetAlias, type ProviderId } from '../../../shared/providers.mjs'
 
 type Listener = () => void
 
@@ -37,7 +38,7 @@ const defaultSettings: AppSettings = {
   customForegroundColor: '#dfdbc3',
   customCursorColor: '#dfdbc3',
   globalEnvVars: [],
-  defaultAgent: 'claude-code' as AgentPresetId,
+  defaultAgent: getDefaultPreset().id as AgentPresetId,
   agentAutoCommand: true,
   agentCommandType: 'claude',
   agentCustomCommand: '',
@@ -59,12 +60,11 @@ const defaultSettings: AppSettings = {
 }
 
 function normalizeDefaultAgent(value: unknown): AgentPresetId {
-  if (value === 'openai-agent') return 'codex-agent'
   if (typeof value === 'string') {
-    const preset = getAgentPreset(value)
-    if (preset && (!preset.debug || host.debug.isDebugMode === true)) return value as AgentPresetId
+    const preset = getAgentPreset(resolvePresetAlias(value))
+    if (preset && (!preset.debug || host.debug.isDebugMode === true)) return preset.id as AgentPresetId
   }
-  return defaultSettings.defaultAgent ?? 'claude-code'
+  return defaultSettings.defaultAgent ?? getDefaultPreset().id
 }
 
 class SettingsStore {
@@ -364,6 +364,31 @@ class SettingsStore {
     this.settings = { ...this.settings, accountSwitching: enabled }
     this.notify()
     this.save()
+  }
+
+  /** Options for the provider-toggle helpers in shared/providers.mjs. */
+  providerToggleOptions(): { debug: boolean } {
+    return { debug: host.debug.isDebugMode === true }
+  }
+
+  isProviderEnabled(providerId: ProviderId): boolean {
+    return isProviderEnabled(providerId, this.settings.providers, this.providerToggleOptions())
+  }
+
+  /**
+   * Enable or disable a provider (Settings → Providers). Refuses, returning
+   * false, to switch off the last enabled provider.
+   */
+  async setProviderEnabled(providerId: ProviderId, enabled: boolean): Promise<boolean> {
+    const toggles = this.settings.providers
+    if (!enabled && !canDisableProvider(providerId, toggles, this.providerToggleOptions())) return false
+    const providers = { ...toggles, [providerId]: { enabled } }
+    // The host builds its capability list from the saved settings. Publishing
+    // before save resolves can leave a re-enabled provider missing until restart.
+    await host.settings.save(JSON.stringify({ ...this.settings, providers }))
+    this.settings = { ...this.settings, providers }
+    this.notify()
+    return true
   }
 
   isAccountSwitchingEnabled(): boolean {

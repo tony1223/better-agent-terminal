@@ -153,7 +153,7 @@ export async function stageUpdaterArtifacts(options = {}) {
   // Separate updater bundles (*.tar.gz) are NOT shipped on the versioned release
   // — they'd confuse users about which file to download. Copy them next to the
   // meta so they travel in the updater-meta artifact, and generate-update-manifest
-  // later publishes them to the pinned `manifests` release under a fixed name.
+  // later publishes them to the pinned `manifests` release under an immutable name.
   // Installers that double as the updater target (.exe, bare .AppImage) already
   // live on the versioned release, so they are not copied here.
   if (assetName.endsWith('.tar.gz')) {

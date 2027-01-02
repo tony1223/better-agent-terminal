@@ -12,6 +12,8 @@
 // src-tauri/src/commands/update.rs (latest-{channel}-{mode}.json), and are
 // uploaded to the pinned `manifests` GitHub release.
 
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -21,9 +23,9 @@ const defaultArtifactsDir = resolve('artifacts')
 const defaultOutDir = resolve('manifests-out')
 
 // Separate updater bundles (.app.tar.gz / .AppImage.tar.gz) are published to the
-// pinned `manifests` release under a fixed, per-channel/mode/target name and
-// clobbered each release — keeping the versioned release free of confusing
-// download-which-one *.tar.gz assets. Installers that double as the updater
+// pinned `manifests` release under immutable names. A client that has already
+// fetched a manifest must still receive the payload matching that signature
+// while another version is being published. Installers that double as the updater
 // target (Windows .exe, bare Linux .AppImage) stay on the versioned release.
 const MANIFESTS_RELEASE_BASE = `https://github.com/${REPO}/releases/download/manifests`
 
@@ -69,6 +71,7 @@ export async function generateUpdateManifests(options = {}) {
 
   const channel = channelForTag(tag)
   const version = stripV(tag)
+  if (!/^\d+\.\d+\.\d+(?:-pre\.\d+)?$/.test(version)) throw new Error('Invalid BAT release version')
   const releaseBase = `https://github.com/${REPO}/releases/download/${tag}`
 
   const metaFiles = await findMetaFiles(artifactsDir)
@@ -83,11 +86,22 @@ export async function generateUpdateManifests(options = {}) {
   for (const file of metaFiles) {
     const meta = JSON.parse(await readFile(file, 'utf8'))
     const { target, mode, version: metaVersion, assetName, signature } = meta
-    if (!target || !mode || !assetName || !signature) {
-      throw new Error(`incomplete updater meta in ${file}: ${JSON.stringify(meta)}`)
+    if (!/^(darwin|windows|linux)-(aarch64|x86_64)$/.test(target) ||
+        !['all-in-one', 'lightweight'].includes(mode) ||
+        typeof assetName !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(assetName) ||
+        typeof signature !== 'string' || !signature.trim()) {
+      throw new Error(`invalid updater meta in ${file}`)
     }
     if (stripV(metaVersion) !== version) {
       throw new Error(`version mismatch in ${file}: meta ${metaVersion} vs tag ${version}`)
+    }
+    const expectedExtension = {
+      darwin: /\.app\.tar\.gz$/,
+      linux: /\.AppImage(?:\.tar\.gz)?$/,
+      windows: /\.exe$/,
+    }[target.split('-')[0]]
+    if (!expectedExtension.test(assetName) || assetName.includes('.lightweight.') !== (mode === 'lightweight')) {
+      throw new Error(`updater asset does not match ${target} (${mode}): ${assetName}`)
     }
     if (!byMode.has(mode)) byMode.set(mode, {})
     const platforms = byMode.get(mode)
@@ -98,18 +112,17 @@ export async function generateUpdateManifests(options = {}) {
     const ext = updaterTarballExt(assetName)
     let url
     if (ext) {
-      // Separate updater bundle: it was copied next to this meta by
-      // stage-updater-artifacts. Re-stage it into the manifest output under a
-      // fixed name so the publish step uploads it to the pinned `manifests`
-      // release (clobbered every release), and point the manifest there.
-      const fixedName = `bat-updater-${channel}-${mode}-${target}${ext}`
+      // A rebuild of the same tag may also have different signed bytes.
       const src = join(dirname(file), assetName)
       try {
-        await copyFile(src, join(outDir, fixedName))
+        const hash = createHash('sha256')
+        for await (const chunk of createReadStream(src)) hash.update(chunk)
+        const name = `bat-updater-${channel}-${mode}-${target}-v${version}-${hash.digest('hex')}${ext}`
+        await copyFile(src, join(outDir, name))
+        url = `${MANIFESTS_RELEASE_BASE}/${name}`
       } catch (err) {
         throw new Error(`updater bundle missing for ${target} (${mode}): expected ${src} — ${err?.message || err}`)
       }
-      url = `${MANIFESTS_RELEASE_BASE}/${fixedName}`
     } else {
       // Installer that doubles as the updater target (Windows .exe, bare Linux
       // .AppImage): it already ships on the versioned release.
@@ -123,9 +136,8 @@ export async function generateUpdateManifests(options = {}) {
   // NEXT -pre tag ships, skipping newer stable releases entirely. So stable
   // releases publish the same manifest content to BOTH channels (the pre copy
   // simply points at the stable assets). Pre releases never touch the stable
-  // channel — stable installs must never be offered a -pre build. If a stable
-  // manifest ever overwrites a newer -pre entry, clients are still safe: the
-  // Tauri updater only offers versions greater than the installed one.
+  // channel. The publisher checks each channel for a newer version under
+  // the same concurrency lock before it changes any live pointers.
   const channels = channel === 'stable' ? ['stable', 'pre'] : [channel]
   const written = []
   for (const [mode, platforms] of byMode) {

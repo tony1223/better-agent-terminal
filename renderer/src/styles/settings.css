@@ -52,14 +52,16 @@
 
 .settings-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
-  padding: 0 16px;
+  padding: 0 12px;
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
 }
 
 .settings-tab-btn {
-  padding: 8px 14px;
+  flex: 1 0 auto;
+  padding: 8px;
   font-size: 12px;
   background: none;
   border: none;
@@ -68,6 +70,19 @@
   cursor: pointer;
   white-space: nowrap;
   margin-bottom: -1px;
+}
+
+@media (max-width: 480px) {
+  .settings-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 0 6px;
+  }
+
+  .settings-tab-btn {
+    white-space: normal;
+    padding: 6px 2px;
+  }
 }
 
 .settings-tab-btn.active {
@@ -887,5 +902,67 @@
 
 .statusline-template-btn:hover {
   background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Settings → Providers */
+.providers-settings > .settings-hint,
+.provider-settings-section .settings-hint {
+  margin-left: 0;
+}
+
+.providers-settings > .settings-hint {
+  margin-bottom: 16px;
+}
+
+.providers-settings .settings-hint {
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.provider-settings-row .settings-checkbox {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: fit-content;
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+
+.provider-settings-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-color);
+}
+
+.provider-settings-row .settings-checkbox:has(:disabled) {
+  cursor: default;
+}
+
+.provider-lock-hint {
+  display: block;
+  color: var(--text-primary);
+  margin-top: 4px;
+}
+
+.provider-settings-row {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.provider-settings-row:last-child {
+  border-bottom: none;
+}
+
+.provider-settings-section {
+  margin: 12px 0 0 7px;
+  padding-left: 16px;
+  border-left: 1px solid var(--border-color);
+  overflow-wrap: anywhere;
+}
+
+.provider-settings-section h3 {
+  margin-bottom: 4px;
+  text-transform: none;
   color: var(--text-primary);
 }

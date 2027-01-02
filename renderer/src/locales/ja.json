@@ -1,5 +1,12 @@
 {
   "common": {
+    "findTerminal": "ターミナル出力を検索",
+    "findMessages": "読み込み済みの会話を検索",
+    "findPrevious": "前の一致",
+    "findNext": "次の一致",
+    "findNoMatches": "一致なし",
+    "terminalScope": "端末",
+    "messageScope": "会話",
     "mailDropFailed": "メールを添付できませんでした。1件64 MiB以下の .msg または .eml ファイルを10件までドロップできます。メールを保存してからファイルをドラッグすることもできます。",
     "page": "ページ",
     "nextPage": "次のページ",
@@ -44,6 +51,8 @@
     "noMatches": "一致するターミナルの種類がありません"
   },
   "settings": {
+    "providerLocalHint": "この設定はローカルに適用されます。リモートセッションでは、接続先で有効なプロバイダーが使われます。",
+    "providerSaveError": "プロバイダーの設定を保存できませんでした。もう一度お試しください。",
     "autoResumeAfterRateLimit": "5H/7D利用制限のリセット後に自動で続行",
     "autoResumeAfterRateLimitHint": "初期設定はオフです。利用制限で中断した Claude・Codex Agent の会話を、ホストが起動中であれば報告されたリセット時刻後に自動で続行します。メッセージの送信、会話の停止、設定の無効化で待機を解除します。リモートの会話はホスト側で設定してください。",
     "allowFastMode": "Fast モードを許可",
@@ -52,7 +61,12 @@
     "tabGeneral": "一般",
     "tabAgent": "エージェント",
     "tabRemote": "リモート",
-    "tabAccounts": "アカウント",
+    "tabProviders": "プロバイダー",
+    "providersTitle": "エージェントのプロバイダー",
+    "providersHint": "無効にすると、新規セッションの選択肢から外れ、使用量の取得とランタイムの自動インストールが停止します。既存のセッションは保持されます。",
+    "providerSessionTypes": "{{types}}",
+    "providerDisabledHint": "新規セッションのメニューに表示されません。",
+    "providerLastEnabled": "少なくとも 1 つのプロバイダーを有効にしてください。",
     "tabRuntime": "ランタイム",
     "tabAdvanced": "詳細",
     "runtimeManager": "ランタイムマネージャー",
@@ -363,6 +377,7 @@
     "accountRemoteLoginAction": "{{host}} でログイン…",
     "accountRemoteLoginChecking": "リモートログイン対応を確認中…",
     "accountRemoteLoginUnsupported": "このホストのバージョンはリモートログインに対応していません。ホストの Better Agent Terminal を更新するか、ホストのターミナルからログインしてください。",
+    "accountApiKeyHint": "このプロバイダーは API キーを使用します。設定で API キーを設定してください。",
     "accountLoggingIn": "ログインしています… ブラウザで完了してください",
     "accountCancelLogin": "キャンセル",
     "remoteHostFallback": "リモートホスト",
@@ -559,6 +574,14 @@
     "daysAgo": "{{count}} 日前"
   },
   "claude": {
+    "placeholderCodex": "Codex にメッセージを送信…",
+    "reloadAgent": "再読み込み",
+    "reloadingAgent": "読み込み中…",
+    "reloadAgentHint": "最新の MCP 設定でエージェントを再起動し、会話を保持します（/bat-reload）",
+    "sandboxMode": "Codex サンドボックスモード",
+    "approvalPolicy": "Codex 承認ポリシー",
+    "sandboxOption": "サンドボックス · {{mode}}",
+    "approvalOption": "承認 · {{policy}}",
     "remoteHistoryUnavailable": "履歴の一部を読み込めませんでした。現在の内容は保持されています。リモートホストが最新か確認してください。",
     "remoteDetail": "全データを表示",
     "previousPart": "前の部分",
@@ -759,5 +782,10 @@
     "imageAttached": "画像を添付しました",
     "removeImage": "画像を削除",
     "hint": "Ctrl+Enter で送信 · Ctrl+V で画像を貼り付け · ↑↓ で履歴"
+  },
+  "providers": {
+    "disabledTitle": "{{provider}} は無効です",
+    "disabledMessage": "セッションは保存されています。ここでプロバイダーを有効にすると再開できます。「設定 → プロバイダー」からも変更できます。",
+    "enable": "{{provider}} を有効にする"
   }
 }

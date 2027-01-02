@@ -1,12 +1,15 @@
-import { useState, memo, lazy, Suspense } from 'react'
+import { useState, useRef, useEffect, memo, lazy, Suspense } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TerminalInstance } from '../types'
 import { TerminalPanel } from './TerminalPanel'
+import { PanelFind } from './PanelFind'
 import { ActivityIndicator } from './ActivityIndicator'
 import { PromptBox } from './PromptBox'
 import { getAgentPreset } from '../types/agent-presets'
 import { workspaceStore } from '../stores/workspace-store'
 import { WorktreeMergedChip } from './WorktreeMergedChip'
+import { getProvider, isPresetEnabled, isSdkAgentPreset, panelOfPreset, providerOfPreset, type ProviderId } from '../../../shared/providers.mjs'
+import { settingsStore, useSettings } from '../stores/settings-store'
 
 // Lazy load heavy components
 const ClaudeAgentPanel = lazy(() => import('./ClaudeAgentPanel').then(m => ({ default: m.ClaudeAgentPanel })))
@@ -24,19 +27,46 @@ interface MainPanelProps {
   onSwitchApiVersion?: (id: string) => void
   workspaceId?: string
   isRemoteConnected?: boolean
-  onRequestLogin?: (kind: 'claude' | 'codex') => void
+  onRequestLogin?: (kind: ProviderId) => void
 }
 
 export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, onRestart, onSwitchApiVersion, workspaceId, isRemoteConnected = false, onRequestLogin }: Readonly<MainPanelProps>) {
   const isWorker = !!terminal.procfilePath
   const isAgent = terminal.agentPreset && terminal.agentPreset !== 'none'
-  const isClaudeChannelAgent = terminal.agentPreset === 'claude-channel'
-  const isClaudeCliAgent = terminal.agentPreset === 'claude-cli-agent'
-  const isSdkManaged = terminal.agentPreset === 'claude-code' || terminal.agentPreset === 'claude-code-v2' || terminal.agentPreset === 'claude-code-worktree' || terminal.agentPreset === 'codex-agent' || terminal.agentPreset === 'codex-agent-worktree' || terminal.agentPreset === 'codex-fugu'
-  const isClaudeCli = terminal.agentPreset === 'claude-cli' || terminal.agentPreset === 'claude-cli-worktree'
-  const isCodexAgent = terminal.agentPreset === 'codex-agent' || terminal.agentPreset === 'codex-agent-worktree' || terminal.agentPreset === 'codex-fugu'
+  const panel = panelOfPreset(terminal.agentPreset)
+  const isClaudeChannelAgent = panel === 'claude-channel'
+  const isClaudeCliAgent = panel === 'claude-cli-agent'
+  const isSdkManaged = isSdkAgentPreset(terminal.agentPreset)
+  const isClaudeCli = panel === 'claude-cli'
+  const isCodexAgent = panel === 'codex-agent'
+  // A toggle must not tear down an open panel, lose its input draft or hide
+  // a pending approval. Only gate a fresh restore of an inactive session.
+  const providerToggles = useSettings(s => s.providers)
+  const sessionProvider = providerOfPreset(terminal.agentPreset)
+  const disabled = !isRemoteConnected && !!sessionProvider
+    && !isPresetEnabled(terminal.agentPreset, providerToggles, settingsStore.providerToggleOptions())
+  const openedId = useRef<string | null>(null)
+  const providerDisabled = disabled && !isWorker && openedId.current !== terminal.id && !terminal.isAgentRunning && !terminal.hasPendingAction
+  useEffect(() => {
+    if (!providerDisabled) openedId.current = terminal.id
+  }, [providerDisabled, terminal.id])
+  const [enableError, setEnableError] = useState(false)
+  const [enabling, setEnabling] = useState(false)
+  const enableProvider = async () => {
+    if (!sessionProvider || enabling) return
+    setEnabling(true)
+    setEnableError(false)
+    try {
+      if (!await settingsStore.setProviderEnabled(sessionProvider, true)) setEnableError(true)
+    } catch {
+      setEnableError(true)
+    } finally {
+      setEnabling(false)
+    }
+  }
+  const sessionProviderLabel = getProvider(sessionProvider)?.label ?? sessionProvider ?? ''
   const isClaudeCode = isSdkManaged
-  const hasRuntimeError = !!terminal.runtimeError
+  const hasRuntimeError = !providerDisabled && !!terminal.runtimeError
   const agentConfig = isAgent ? getAgentPreset(terminal.agentPreset!) : null
   const agentColorStyle = agentConfig
     ? { '--agent-color': agentConfig.color } as React.CSSProperties
@@ -92,10 +122,10 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
               autoFocus
             />
           ) : (
-            <span>{displayTitle}</span>
+            <span className="main-panel-name" title={displayTitle}>{displayTitle}</span>
           )}
           {terminal.worktreeBranch && (
-            <span className="main-panel-worktree-label">🌳 {terminal.worktreeBranch}</span>
+            <span className="main-panel-worktree-label" title={terminal.worktreeBranch}>🌳 {terminal.worktreeBranch}</span>
           )}
           {terminal.worktreeBranch && terminal.worktreeMergedKind && terminal.worktreeMergedKind !== 'unknown' && (
             <WorktreeMergedChip kind={terminal.worktreeMergedKind} />
@@ -104,7 +134,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
             <span className="terminal-runtime-error-chip">Error</span>
           )}
         </div>
-        {(isClaudeCode || isClaudeChannelAgent || isClaudeCliAgent) && !isWorker && (
+        {(isClaudeCode || isClaudeChannelAgent || isClaudeCliAgent) && !isWorker && !providerDisabled && (
           <div className="msg-filter-bar" style={agentColorStyle}>
             <button
               className={`msg-filter-btn${showUserMsg ? ' active' : ''}`}
@@ -145,11 +175,11 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
           </div>
         )}
         <div className="main-panel-actions">
-          <ActivityIndicator
-            terminalId={terminal.id}
-            size="small"
-          />
-          {isAgent && !isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && (
+          {!providerDisabled && <ActivityIndicator terminalId={terminal.id} size="small" />}
+          {isActive && !hasRuntimeError && !providerDisabled && (
+            <PanelFind kind={isClaudeCliAgent ? 'split' : !isWorker && (isClaudeCode || isClaudeChannelAgent) ? 'messages' : 'terminal'} />
+          )}
+          {isAgent && !isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && !providerDisabled && (
             <button
               className={`action-btn ${showPromptBox ? 'active' : ''}`}
               onClick={() => setShowPromptBox(!showPromptBox)}
@@ -159,13 +189,15 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
             </button>
           )}
           {/* V1/V2 switch buttons hidden — logic preserved in WorkspaceView.handleSwitchApiVersion */}
-          <button
-            className="action-btn"
-            onClick={() => onRestart(terminal.id)}
-            title={t('terminal.restartTerminal')}
-          >
-            ⟳
-          </button>
+          {!providerDisabled && (
+            <button
+              className="action-btn"
+              onClick={() => onRestart(terminal.id)}
+              title={t('terminal.restartTerminal')}
+            >
+              ⟳
+            </button>
+          )}
           <button
             className="action-btn danger"
             onClick={() => onClose(terminal.id)}
@@ -193,6 +225,21 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
               isActive={isActive}
             />
           </Suspense>
+        ) : providerDisabled ? (
+          <div className="terminal-runtime-error-panel provider-disabled-panel">
+            <div className="terminal-runtime-error-title">
+              {t('providers.disabledTitle', { provider: sessionProviderLabel })}
+            </div>
+            <div className="terminal-runtime-error-message">{t('providers.disabledMessage')}</div>
+            <button
+              className="terminal-runtime-error-retry"
+              disabled={enabling}
+              onClick={enableProvider}
+            >
+              {t('providers.enable', { provider: sessionProviderLabel })}
+            </button>
+            {enableError && <p role="alert">{t('settings.providerSaveError')}</p>}
+          </div>
         ) : isClaudeChannelAgent ? (
           <Suspense fallback={<div className="loading-panel" />}>
             <ClaudeChannelAgentPanel
@@ -269,7 +316,7 @@ export const MainPanel = memo(function MainPanel({ terminal, isActive, onClose, 
           />
         )}
       </div>
-      {!isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && showPromptBox && (
+      {!isClaudeCode && !isClaudeChannelAgent && !isClaudeCliAgent && !providerDisabled && showPromptBox && (
         <PromptBox terminalId={terminal.id} />
       )}
     </div>

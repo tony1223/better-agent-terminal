@@ -14,6 +14,7 @@ import { sendEvent } from '../lib/protocol.mjs'
 import { sessions as hostSessions } from '../lib/state.mjs'
 import { info as logInfo, warn as logWarn, error as logError } from '../lib/logger.mjs'
 import { activeWorktrees, worktreeCreate, worktreeRehydrate, worktreeGetBranch, worktreeStatus, worktreeRemove } from './worktree.mjs'
+import { sdkRuntimeFamilyOfPreset } from '../../../shared/providers.mjs'
 
 const CODEX_MODELS = [
   { value: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', description: 'Native audio - video understanding via Codex' },
@@ -65,7 +66,7 @@ const sessions = new Map()
 const sdkThreadIds = new Map()
 
 export function isCodexAgentPreset(agentPreset) {
-  return agentPreset === 'codex-agent' || agentPreset === 'codex-agent-worktree'
+  return sdkRuntimeFamilyOfPreset(agentPreset) === 'codex'
 }
 
 export function isCodexSession(sessionId) {

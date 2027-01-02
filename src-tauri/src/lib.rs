@@ -39,6 +39,7 @@ mod panic_log;
 mod remote_client;
 mod remote_history;
 mod profile_context;
+mod providers;
 mod remote_server;
 mod remote_tool_preview;
 mod sidecar;

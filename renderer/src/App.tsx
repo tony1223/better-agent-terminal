@@ -29,6 +29,8 @@ import {
 } from './utils/remote-profile-events'
 import { rememberMountedWorkspace } from './utils/workspace-mounts'
 import type { AppState, EnvVariable, TerminalInstance } from './types'
+import { panelOfPreset } from '../../shared/providers.mjs'
+import { accountSwitchedEvent, hostProviderOf } from './providers/account-routing'
 
 // Panel settings interface
 interface PanelSettings {
@@ -223,16 +225,14 @@ export default function App() {
     )
   }, [activeProfileIsRemote, activeRemoteProfileId, activeRemoteOrigin])
 
-  // Background auto-update + first-run runtime auto-install: run only in the
-  // main window so multiple windows never install concurrently.
+  // Only the main window checks for app updates.
   useEffect(() => {
-    if (!isTauri) return
+    if (!isTauri()) return
     let cancelled = false
     host.app.getWindowId()
       .then((id: string | null) => {
         if (cancelled || id !== 'main') return
         startAutoUpdate()
-        startRuntimeAutoInstall()
       })
       .catch(() => { /* not the main window or no window id — skip */ })
     return () => { cancelled = true }
@@ -815,6 +815,8 @@ export default function App() {
         const tLoad = performance.now()
         // Load settings first (lightweight, no re-render), then workspaces (triggers heavy re-render)
         await settingsStore.load()
+        // A slow profile load must not install runtimes for disabled providers.
+        if (isTauri() && winId === 'main') startRuntimeAutoInstall()
         dlog(`[init] settingsStore.load: ${(performance.now() - tLoad).toFixed(0)}ms`)
 
         // Sync i18n language with saved setting
@@ -891,8 +893,7 @@ export default function App() {
     // account chip and the agent panels already listen on, so one subscription
     // here keeps every view in this window in sync with host-owned state.
     const unsubAccountChanged = host.claude.onAccountChanged(payload => {
-      const kind = payload?.agent === 'codex' ? 'codex' : 'claude'
-      window.dispatchEvent(new CustomEvent(`${kind}-account-switched`, {
+      window.dispatchEvent(new CustomEvent(accountSwitchedEvent(hostProviderOf(payload?.agent)), {
         detail: { accountId: payload?.accountId ?? undefined },
       }))
     })
@@ -1366,7 +1367,7 @@ export default function App() {
       {/* Right sidebar: tabbed Snippets / Skills (Skills only for Claude Code terminals) */}
       {(() => {
         const focusedTerminal = state.focusedTerminalId ? state.terminals.find(t2 => t2.id === state.focusedTerminalId) : null
-        const isClaudeCode = focusedTerminal?.agentPreset === 'claude-code' || focusedTerminal?.agentPreset === 'claude-code-v2'
+        const isClaudeCode = panelOfPreset(focusedTerminal?.agentPreset) === 'claude-agent'
         const effectiveTab = isClaudeCode ? rightPanelTab : 'snippets'
 
         if (!showSnippetSidebar) return null

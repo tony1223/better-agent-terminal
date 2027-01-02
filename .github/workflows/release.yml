@@ -32,7 +32,11 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      release_sha: ${{ steps.source.outputs.sha }}
       matrix: ${{ steps.plan.outputs.matrix }}
       win_labels: ${{ steps.win-runner.outputs.labels }}
 
@@ -49,6 +53,19 @@ jobs:
             echo "A source run id is only valid for macOS recovery"
             exit 1
           fi
+
+      - name: Resolve the immutable application revision
+        id: source
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre\.[0-9]+)?$ ]] || { echo 'Invalid BAT release tag'; exit 1; }
+          sha=$(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Release tag commit missing'; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Skip release verification
         if: env.RUN_RELEASE_VERIFICATION != 'true'
@@ -151,7 +168,7 @@ jobs:
         if: env.RUN_RELEASE_VERIFICATION == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ steps.source.outputs.sha }}
 
       # Always use the helpers from the workflow revision. A macOS recovery
       # can target an older tag that predates the new packaging scripts.
@@ -161,9 +178,30 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .bat-ci
-          sparse-checkout: .github/actions/desktop
+          sparse-checkout: |
+            .github/actions/desktop
+            /scripts/generate-update-manifest.mjs
+            /scripts/publish-update-manifests.mjs
+            /scripts/upload-release-asset.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
+
+      - name: Verify original release before allocating a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+          MACOS_ONLY: ${{ inputs.macos_only }}
+          SOURCE_RUN_ID: ${{ inputs.reuse_updater_run_id }}
+        run: node .bat-ci/.github/actions/desktop/release-source.mjs
+
+      - name: Record release source
+        uses: actions/upload-artifact@v4
+        with:
+          name: bat-release-source
+          path: release-source.json
+          overwrite: true
+          if-no-files-found: error
 
       - name: Plan desktop builds
         id: plan
@@ -234,7 +272,7 @@ jobs:
           else
             PRERELEASE=()
             case "$RELEASE_TAG" in *-pre*) PRERELEASE=(--prerelease);; esac
-            gh release create "$RELEASE_TAG" \
+            gh release create "$RELEASE_TAG" --verify-tag \
               --title "$RELEASE_TAG" \
               --generate-notes \
               "${PRERELEASE[@]}"
@@ -262,6 +300,7 @@ jobs:
     permissions:
       contents: write
     env:
+      BAT_CHOCO_PUBLISH: ${{ vars.BAT_CHOCO_PUBLISH }}
       BAT_RELEASE_PLATFORM: ${{ matrix.platform }}
       BAT_RELEASE_ARCH: ${{ matrix.arch }}
       BAT_RELEASE_EXTS: ${{ matrix.release_exts }}
@@ -274,7 +313,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.verify.outputs.release_sha }}
           # checkout's default clean is `git clean -ffdx` + `git reset --hard`.
           # On a hosted runner that is free — the VM is new anyway. On a reused
           # self-hosted workspace the -x would delete every gitignored file,
@@ -692,51 +731,26 @@ jobs:
   # manifests published for the legs that worked. Only a failure to open the
   # release page in the first place stops it.
   release:
-    needs: [create-release, build]
+    needs: [verify, create-release, build]
     if: ${{ always() && needs.create-release.result == 'success' }}
+    # Stable updates both channels. Serialize only final publication.
+    concurrency:
+      group: bat-updater-manifests
+      cancel-in-progress: false
+    outputs:
+      has_windows: ${{ steps.legs.outputs.has_windows }}
+      stable: ${{ steps.publish.outputs.stable }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
 
     steps:
-      # Checkout first: actions/checkout cleans the workspace, which would wipe
-      # the downloaded artifacts/ dir if it ran afterwards.
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-
+      - *release-tools
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-
-      # Only the updater sidecars. The installers are not downloaded any more —
-      # they went straight from each build leg to the release page, and
-      # generate-update-manifest reads nothing but updater-meta.json plus the
-      # *.tar.gz bundles staged beside it.
-      - name: Wait for original run before merging updater metadata
-        if: inputs.macos_only
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SOURCE_RUN_ID: ${{ inputs.reuse_updater_run_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected_sha=$(git rev-parse HEAD)
-          for attempt in $(seq 1 45); do
-            run=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID")
-            [ "$(printf '%s' "$run" | jq -r .head_sha)" = "$expected_sha" ] || { echo "Source run does not match release tag commit"; exit 1; }
-            [ "$(printf '%s' "$run" | jq -r .display_title)" = "Release $RELEASE_TAG" ] || { echo "Source run is for a different release"; exit 1; }
-            if [ "$(printf '%s' "$run" | jq -r .status)" = "completed" ]; then
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "Original run did not finish in time"
-          exit 1
 
       # Keep every successful original leg. Download the current run second so
       # recovered metadata takes precedence without replacing other installers.
@@ -772,6 +786,12 @@ jobs:
           assets=$(gh release view "$RELEASE_TAG" --json assets --jq '[.assets[].name] | sort | .[]')
           echo "published assets:"
           echo "$assets" | sed 's/^/  /'
+          if grep -Fxq "BetterAgentTerminal.Setup.${RELEASE_TAG#v}.exe" <<< "$assets"; then
+            echo 'has_windows=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_windows=false' >> "$GITHUB_OUTPUT"
+            echo 'Chocolatey skipped because the full Windows installer is unavailable.' >> "$GITHUB_STEP_SUMMARY"
+          fi
           # The Homebrew cask installs the macOS build; bumping the tap when no
           # .dmg shipped would point users at a download that does not exist.
           if echo "$assets" | grep -q '\.dmg$'; then
@@ -789,39 +809,12 @@ jobs:
       - name: Generate update manifests
         env:
           RELEASE_TAG: ${{ env.RELEASE_TAG }}
-        run: node scripts/generate-update-manifest.mjs artifacts manifests-out
-
-      - name: Validate update manifests
-        run: |
-          node -e '
-            const fs = require("fs");
-            const dir = "manifests-out";
-            const files = fs.readdirSync(dir).filter(f => f.endsWith(".json"));
-            if (files.length === 0) throw new Error("no manifests generated");
-            for (const f of files) {
-              const m = JSON.parse(fs.readFileSync(dir + "/" + f, "utf8"));
-              if (!m.version || typeof m.version !== "string") throw new Error(f + ": missing version");
-              if (!m.platforms || typeof m.platforms !== "object") throw new Error(f + ": missing platforms");
-              const keys = Object.keys(m.platforms);
-              if (keys.length === 0) throw new Error(f + ": empty platforms");
-              for (const k of keys) {
-                const p = m.platforms[k];
-                if (!p.url || !/^https:\/\//.test(p.url)) throw new Error(f + ": " + k + " bad url");
-                if (!p.signature) throw new Error(f + ": " + k + " missing signature");
-                // Updater bundles we republish to the `manifests` release must be
-                // present locally so the publish step actually uploads them.
-                if (p.url.includes("/releases/download/manifests/")) {
-                  const fname = p.url.split("/").pop();
-                  if (!fs.existsSync(dir + "/" + fname)) throw new Error(f + ": " + k + " references missing manifests asset " + fname);
-                }
-              }
-              console.log("✓ " + f + " (" + keys.join(", ") + ")");
-            }
-          '
+        run: node .bat-ci/scripts/generate-update-manifest.mjs artifacts manifests-out
 
       - name: Ensure manifests release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view manifests >/dev/null 2>&1 || \
             gh release create manifests \
@@ -830,15 +823,15 @@ jobs:
               --latest=false
 
       - name: Publish update manifests
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # Uploads the latest-*.json manifests AND the fixed-name updater bundles
-        # (*.app.tar.gz / *.AppImage.tar.gz). --clobber overwrites the previous
-        # release's bundles so the pinned release never accumulates old versions.
-        run: gh release upload manifests manifests-out/* --clobber
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ needs.verify.outputs.release_sha }}
+        run: node .bat-ci/scripts/publish-update-manifests.mjs manifests-out
 
       - name: Update Homebrew tap
-        if: ${{ !contains(env.RELEASE_TAG, '-pre') && steps.legs.outputs.has_mac == 'true' }}
+        if: ${{ !contains(env.RELEASE_TAG, '-pre') && steps.legs.outputs.has_mac == 'true' && steps.publish.outputs.stable == 'true' }}
         uses: peter-evans/repository-dispatch@v3
         with:
           token: ${{ secrets.TAP_GITHUB_TOKEN }}
@@ -847,7 +840,7 @@ jobs:
           client-payload: '{"version": "${{ steps.version.outputs.VERSION }}"}'
 
       - name: Update Homebrew tap (pre-release)
-        if: ${{ contains(env.RELEASE_TAG, '-pre') && steps.legs.outputs.has_mac == 'true' }}
+        if: ${{ contains(env.RELEASE_TAG, '-pre') && steps.legs.outputs.has_mac == 'true' && steps.publish.outputs.pre == 'true' }}
         uses: peter-evans/repository-dispatch@v3
         with:
           token: ${{ secrets.TAP_GITHUB_TOKEN }}
@@ -882,102 +875,53 @@ jobs:
           gh release edit "$RELEASE_TAG" --notes-file release-notes.md
 
   choco:
-    needs: [build, release]
-    # `always()` for the same reason as `release`: a failed Linux or macOS leg
-    # says nothing about whether the Windows installer is publishable.
-    if: ${{ always() && !inputs.macos_only && !contains(inputs.release_tag, '-pre') && needs.release.result == 'success' }}
-    # Deliberately still windows-latest: this job downloads a built artifact and
-    # checksums it, so it never runs node-gyp and the VS 2026 problem that pins
-    # the build legs to windows-2025 cannot reach it.
+    needs: [verify, build, release]
+    # A failed non-Windows leg must not block a published Windows installer.
+    if: >-
+      always() && !inputs.macos_only && !contains(inputs.release_tag, '-pre') &&
+      needs.release.result == 'success' && needs.release.outputs.stable == 'true' &&
+      needs.release.outputs.has_windows == 'true' && vars.BAT_CHOCO_PUBLISH != 'false'
+    permissions:
+      contents: read
     runs-on: windows-latest
-
     steps:
-      - name: Check if Chocolatey publish is enabled
-        id: gate
-        shell: bash
-        run: |
-          # Chocolatey package pending review — skip until after 2026-04-30 UTC
-          if [[ "$(date -u +%Y%m%d)" -lt "20260501" ]]; then
-            echo "skip=true" >> $GITHUB_OUTPUT
-            echo "Skipping: Chocolatey package not yet approved"
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Checkout code
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
+      - name: Checkout package template
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.verify.outputs.release_sha }}
+          sparse-checkout: choco
+          persist-credentials: false
+      - *release-tools
 
-      # Tolerated, not required: if the Windows leg is the one that failed there
-      # is no artifact to package, and that must not fail the run — the other
-      # platforms have already shipped.
       - name: Download Windows artifact
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
         id: winartifact
-        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: release-win-all-in-one
           path: artifacts
 
-      - name: Skip Chocolatey without a Windows installer
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome != 'success'
-        shell: bash
-        run: echo "::warning::the Windows leg produced no artifact; skipping the Chocolatey push"
-
-      - name: Extract version from tag
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
-        id: version
-        shell: bash
-        run: echo "VERSION=${RELEASE_TAG#v}" >> $GITHUB_OUTPUT
-
-      - name: Find installer and compute checksum
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
-        id: checksum
+      - name: Verify installer and pack Chocolatey package
+        if: steps.winartifact.outcome == 'success'
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -Path artifacts -Recurse -Filter "*.exe" | Select-Object -First 1
-          if (-not $exe) { throw "No .exe found in artifacts" }
-          Write-Host "Found installer: $($exe.Name)"
-          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
-          Write-Host "SHA256: $hash"
-          echo "SHA256=$hash" >> $env:GITHUB_OUTPUT
-          echo "EXE_NAME=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          ./.bat-ci/.github/actions/desktop/pack-chocolatey.ps1 -Tag $env:RELEASE_TAG -OutDir "$env:RUNNER_TEMP/bat-choco"
 
-      - name: Prepare Chocolatey package
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
+      - name: Push Chocolatey package
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+          DRY_RUN: ${{ vars.BAT_CHOCO_DRY_RUN }}
         shell: pwsh
         run: |
-          $version = "${{ steps.version.outputs.VERSION }}"
-          $checksum = "${{ steps.checksum.outputs.SHA256 }}"
-          $exeName = "${{ steps.checksum.outputs.EXE_NAME }}"
-
-          # Update version in nuspec
-          $nuspec = Get-Content choco/better-agent-terminal.nuspec -Raw
-          $nuspec = $nuspec -replace '<version>.*?</version>', "<version>$version</version>"
-          Set-Content choco/better-agent-terminal.nuspec $nuspec
-
-          # Update checksum and Tauri installer filename in install script
-          $install = Get-Content choco/tools/chocolateyinstall.ps1 -Raw
-          $install = $install -replace '__CHECKSUM64__', $checksum
-          $install = $install -replace '__EXE_NAME__', $exeName
-          Set-Content choco/tools/chocolateyinstall.ps1 $install
-
-      - name: Pack and push
-        if: steps.gate.outputs.skip != 'true' && steps.winartifact.outcome == 'success'
-        shell: pwsh
-        run: |
-          choco pack choco/better-agent-terminal.nuspec --output-directory .
-          $nupkg = Get-ChildItem -Filter "*.nupkg" | Select-Object -First 1
-          if (-not $nupkg) { throw "choco pack failed - no .nupkg file created" }
-          Write-Host "Pushing $($nupkg.Name)..."
-          choco push $nupkg.FullName --source https://push.chocolatey.org/ --api-key "${{ secrets.CHOCO_API_KEY }}"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Chocolatey push failed with exit code $LASTEXITCODE; release artifacts were already published."
+          if ($env:DRY_RUN -eq 'true' -or -not $env:CHOCO_API_KEY) {
+            $message = if ($env:DRY_RUN -eq 'true') { 'Dry run' } else { 'Missing CHOCO_API_KEY' }
+            Write-Host "::warning::${message}. Package built but not pushed."
+            "Chocolatey skipped. ${message}." >> $env:GITHUB_STEP_SUMMARY
             exit 0
           }
+          $package = Get-Item -LiteralPath "$env:RUNNER_TEMP/bat-choco/better-agent-terminal.$($env:RELEASE_TAG.Substring(1)).nupkg"
+          choco push $package.FullName --source https://push.chocolatey.org/ --api-key $env:CHOCO_API_KEY
+          if ($LASTEXITCODE -ne 0) { throw "Chocolatey push failed ($LASTEXITCODE). Desktop assets remain published." }
+          "Chocolatey pushed $($package.Name)." >> $env:GITHUB_STEP_SUMMARY
 
   # Self-contained, install-and-go Linux server bundles for the tauri-free
   # `bat-server` (no WebKit, no xvfb, no manual sidecar provisioning). Compile in
@@ -1021,7 +965,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.verify.outputs.release_sha }}
 
       - *release-tools
       - name: Setup pnpm
@@ -1133,6 +1077,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bat-server-${{ matrix.bundle_target }}
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
           path: |
             dist-bat-server/bat-server-${{ matrix.bundle_target }}.tar.gz
             dist-bat-server/bat-server-${{ matrix.appimage_arch }}.AppImage

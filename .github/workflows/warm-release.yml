@@ -1,6 +1,6 @@
 name: Warm stable desktop builds
 
-# Run separately so a slow runner or a cache failure cannot delay a preview.
+# Manual on main. Only opt in to speculative work when a stable build is near.
 on:
   workflow_dispatch:
   workflow_run:
@@ -14,10 +14,10 @@ permissions:
 jobs:
   plan:
     if: >-
-      vars.BAT_WARM_RELEASE != 'false' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-        (github.event.workflow_run.event == 'workflow_dispatch' &&
+        (vars.BAT_WARM_RELEASE == 'true' &&
+         github.event.workflow_run.event == 'workflow_dispatch' &&
          github.event.workflow_run.conclusion == 'success' &&
          contains(github.event.workflow_run.display_title, '-pre')))
     runs-on: ubuntu-latest

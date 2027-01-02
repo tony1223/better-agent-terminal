@@ -61,15 +61,6 @@ runs:
           node scripts/verify-release-asset-sizes.js "$BAT_RELEASE_DIR/bundle"
         fi
 
-    - name: Upload installer artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: ${{ env.BAT_ARTIFACT }}
-        path: |
-          ${{ env.BAT_RELEASE_DIR }}/bundle/**/*${{ env.BAT_RELEASE_EXTS }}
-          !${{ env.BAT_RELEASE_DIR }}/bundle/**/rw.*.dmg
-        if-no-files-found: error
-
     # Bash 3.2 on macOS has no globstar. Only publish the normalized installer
     # for this mode, and withhold its manifest entry if the upload failed.
     - name: Publish this platform's installer to the release
@@ -94,4 +85,19 @@ runs:
       with:
         name: updater-meta-${{ env.BAT_ARTIFACT }}
         path: updater-meta/${{ env.BAT_BUNDLE_MODE }}
+        compression-level: 0
+        overwrite: true
+        if-no-files-found: error
+
+    # Public installers have already been uploaded. Only stable Chocolatey consumes
+    # a second copy. Keep signed updater metadata independent for all modes.
+    - name: Stage stable Windows installer for Chocolatey
+      if: env.BAT_ARTIFACT == 'release-win-all-in-one' && !contains(env.RELEASE_TAG, '-pre') && env.BAT_CHOCO_PUBLISH != 'false'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.BAT_ARTIFACT }}
+        compression-level: 0
+        retention-days: 3
+        overwrite: true
+        path: ${{ env.BAT_RELEASE_DIR }}/bundle/**/BetterAgentTerminal.Setup.*.exe
         if-no-files-found: error

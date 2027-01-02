@@ -1,22 +1,13 @@
 import { host } from '../host-api'
-import { useEffect, useState, memo } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore, memo } from 'react'
+import { previews } from '../utils/terminal-preview'
+export { clearPreviewCache } from '../utils/terminal-preview'
 import { useTranslation } from 'react-i18next'
 import type { TerminalInstance } from '../types'
 import { ActivityIndicator } from './ActivityIndicator'
 import { settingsStore } from '../stores/settings-store'
 import { workspaceStore } from '../stores/workspace-store'
 import { getAgentPreset } from '../types/agent-presets'
-
-// Global preview cache - persists across component unmounts
-const MAX_PREVIEW_CACHE = 100
-const previewCache = new Map<string, string>()
-const previewSubscribers = new Map<string, Set<() => void>>()
-
-/** Remove a terminal's preview from the cache (call when terminal is destroyed) */
-export function clearPreviewCache(terminalId: string) {
-  previewCache.delete(terminalId)
-  previewSubscribers.delete(terminalId)
-}
 
 // Rename requests from outside the thumbnail (e.g. the context menu) put the
 // matching thumbnail into inline-edit mode. One subscriber per terminal id.
@@ -25,91 +16,22 @@ export function requestThumbnailRename(terminalId: string) {
   renameSubscribers.get(terminalId)?.()
 }
 
-function updatePreviewCache(id: string, value: string) {
-  previewCache.set(id, value)
-  previewSubscribers.get(id)?.forEach(fn => fn())
-}
-
-function subscribeToPreview(id: string, fn: () => void): () => void {
-  if (!previewSubscribers.has(id)) previewSubscribers.set(id, new Set())
-  previewSubscribers.get(id)!.add(fn)
-  return () => {
-    const subs = previewSubscribers.get(id)
-    if (!subs) return
-    subs.delete(fn)
-    if (subs.size === 0) previewSubscribers.delete(id)
-  }
-}
-
-// Strip all ANSI escape sequences and problematic characters
-const stripAnsi = (str: string): string => {
-  return str
-    // CSI sequences: \x1b[ followed by params and command char
-    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-    // OSC sequences: \x1b] ... (terminated by BEL \x07 or ST \x1b\\)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    // Other escape sequences: \x1b followed by single char
-    .replace(/\x1b[()][AB012]/g, '')
-    .replace(/\x1b[=>]/g, '')
-    // DCS, PM, APC sequences
-    .replace(/\x1b[PX^_][^\x1b]*\x1b\\/g, '')
-    // Bell character
-    .replace(/\x07/g, '')
-    // Carriage return (often used for overwriting lines)
-    .replace(/\r/g, '')
-    // Any remaining single-char escapes
-    .replace(/\x1b./g, '')
-    // Private Use Area characters (Powerline, Nerd Fonts icons) - causes box characters
-    .replace(/[\uE000-\uF8FF]/g, '')
-    // Braille patterns (often used for terminal graphics)
-    .replace(/[\u2800-\u28FF]/g, '')
-    // Box drawing characters that may not render well at small sizes
-    .replace(/[\u2500-\u257F]/g, '')
-}
-
-// Global listener setup - only once
-let globalListenerSetup = false
-const setupGlobalListener = () => {
-  if (globalListenerSetup) return
-  globalListenerSetup = true
-
-  // Evict oldest entries if cache is too large
-  const evictIfNeeded = () => {
-    if (previewCache.size > MAX_PREVIEW_CACHE) {
-      const firstKey = previewCache.keys().next().value
-      if (firstKey) previewCache.delete(firstKey)
-    }
-  }
-
-  // PTY output for regular terminals
-  host.pty.onOutput((id, data) => {
-    const prev = previewCache.get(id) || ''
-    const combined = prev + data
-    // Keep last 8 lines, clean all ANSI escape sequences for readability
-    const cleaned = stripAnsi(combined)
-    const lines = cleaned.split('\n').slice(-8)
-    updatePreviewCache(id, lines.join('\n'))
-    evictIfNeeded()
-  })
-
-  // Claude agent messages for agent terminal previews
-  host.claude.onMessage((sessionId, message) => {
-    const msg = message as { role?: string; content?: string }
-    if (msg.role === 'assistant' && msg.content) {
-      const lines = msg.content.split('\n').slice(-8)
-      updatePreviewCache(sessionId, lines.join('\n'))
+// Gather output once per renderer. Keep previews even while the workspace
+// is hidden and only notify mounted thumbnails once per animation frame.
+let listening = false
+function setupGlobalListener() {
+  if (listening) return
+  listening = true
+  host.pty.onOutput((id: string, data: string) => previews.write(id, data, 'pty'))
+  host.claude.onMessage((sessionId: string, message: unknown) => {
+    const msg = message as { role?: string; content?: unknown }
+    if (msg?.role === 'assistant' && typeof msg.content === 'string') {
+      previews.write(sessionId, msg.content, 'message')
     }
   })
-
-  // Claude agent streaming text for live preview
-  host.claude.onStream((sessionId, data) => {
-    const stream = data as { text?: string }
-    if (stream.text) {
-      const prev = previewCache.get(sessionId) || ''
-      const combined = prev + stream.text
-      const lines = combined.split('\n').slice(-8)
-      updatePreviewCache(sessionId, lines.join('\n'))
-    }
+  host.claude.onStream((sessionId: string, data: unknown) => {
+    const stream = data as { text?: unknown }
+    if (typeof stream?.text === 'string' && stream.text) previews.write(sessionId, stream.text, 'stream')
   })
 }
 
@@ -120,7 +42,10 @@ interface TerminalThumbnailProps {
 }
 
 export const TerminalThumbnail = memo(function TerminalThumbnail({ terminal, isActive, onClick }: TerminalThumbnailProps) {
-  const [preview, setPreview] = useState<string>(previewCache.get(terminal.id) || '')
+  const preview = useSyncExternalStore(
+    useCallback((notify: () => void) => previews.subscribe(terminal.id, notify), [terminal.id]),
+    () => previews.read(terminal.id),
+  )
   const [fontFamily, setFontFamily] = useState<string>(settingsStore.getFontFamilyString())
 
   // Check if this is an agent terminal
@@ -159,21 +84,13 @@ export const TerminalThumbnail = memo(function TerminalThumbnail({ terminal, isA
   useEffect(() => {
     setupGlobalListener()
 
-    // Subscribe to cache updates for this terminal (event-driven, no polling)
-    const unsubscribePreview = subscribeToPreview(terminal.id, () => {
-      setPreview(previewCache.get(terminal.id) || '')
-    })
-
     // Subscribe to settings changes for font updates
     const unsubscribeSettings = settingsStore.subscribe(() => {
       setFontFamily(settingsStore.getFontFamilyString())
     })
 
-    return () => {
-      unsubscribePreview()
-      unsubscribeSettings()
-    }
-  }, [terminal.id])
+    return unsubscribeSettings
+  }, [])
 
   return (
     <div
@@ -203,7 +120,7 @@ export const TerminalThumbnail = memo(function TerminalThumbnail({ terminal, isA
               autoFocus
             />
           ) : (
-            <span>{displayTitle}</span>
+            <span className="thumbnail-name" title={displayTitle}>{displayTitle}</span>
           )}
         </div>
         <ActivityIndicator terminalId={terminal.id} size="small" />

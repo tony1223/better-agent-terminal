@@ -17,19 +17,40 @@ files. Installer uploads and updater metadata stay separate for each mode.
 
 ## Repository variables
 
-All three optimizations are enabled by default. Set a variable to `false` in
-GitHub Actions to disable it for the next run.
+Shared builds and cross-compilation default to enabled. Speculative warming
+defaults to off. Changes affect the next run.
 
-| Variable | Effect of disabling |
+| Variable | Behavior |
 | --- | --- |
-| `BAT_SHARED_BUILD` | Build and package each mode in a separate job. |
-| `BAT_MAC_X64_CROSS` | Use a native Intel runner for macOS x64 builds and cache warming. |
-| `BAT_WARM_RELEASE` | Skip the independent cache warming workflow. |
+| `BAT_SHARED_BUILD=false` | Build and package each mode in a separate job. |
+| `BAT_MAC_X64_CROSS=false` | Use a native Intel runner for macOS x64 builds and cache warming. |
+| `BAT_WARM_RELEASE=true` | Also warm stable-only caches after a successful preview on main. |
+| `BAT_CHOCO_PUBLISH=false` | Skip the stable Windows installer copy and Chocolatey job. |
+| `BAT_CHOCO_DRY_RUN=true` | Build and check the package without pushing it. |
 
-After a successful preview on main, **Warm stable desktop builds** checks the
+Dispatch **Warm stable desktop builds** manually on main to check the
 macOS x64 and Linux x64 Rust caches. A miss triggers a release library build on
-main without signing or publishing. The workflow also supports manual dispatch
-on main. A cache hit skips the package installs and Cargo build.
+main without signing or publishing. A cache hit skips the package installs and
+Cargo build. Manual dispatch works independently of `BAT_WARM_RELEASE`.
+
+## Publication and retry
+
+Verification resolves the tag to a commit and records it in `bat-release-source`.
+The build checks out that commit. To retry macOS, use the same tag on main
+with `macos_only=true` and the original full run's `reuse_updater_run_id`.
+Verification checks the run and its source before the Mac matrix starts.
+Legacy runs without a record require a matching workflow and tag commit.
+
+All installers go to the public release. Only the stable Windows all-in-one
+installer also travels through Actions to Chocolatey. The installer copy and
+server relay expire after three days. Keep the much smaller metadata and
+signed updater payloads for the normal recovery window.
+
+The final job serializes stable and preview manifest publication. It checks
+the live channel versions, merges targets only for the same version, and
+uploads immutable updater bundles before changing the JSON pointers.
+Unreferenced versioned bundles older than 72 hours are retired on later
+publishes. Both incoming and outgoing pointers are protected on each switch.
 
 ## Measuring a release
 

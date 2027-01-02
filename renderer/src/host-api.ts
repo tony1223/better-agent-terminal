@@ -12,7 +12,9 @@ import { formatError, setRemoteErrorHost } from './utils/resume-recovery'
 // so older shells keep working. We never fall back silently.
 
 import { dispatchTauriNativeDrop } from './utils/tauri-native-drop'
+import { createPtyEventRouter } from './utils/pty-event-router'
 import i18next from 'i18next'
+import { type SdkRuntimeFamily } from '../../shared/providers.mjs'
 
 type BatAppAPI = any
 
@@ -510,7 +512,7 @@ type NotificationEntry = {
   error?: string
   timestamp: number
   read: boolean
-  agentKind?: 'claude' | 'codex'
+  agentKind?: SdkRuntimeFamily
   kind?: 'remote-client'
   title?: string
 }
@@ -529,6 +531,15 @@ function createTauriHost(): BatAppAPI {
   refreshTauriPtyInputTraceMode()
   refreshTauriSystemVersion()
   const platform = detectPlatform()
+  const reportPtyListenerError = (error: unknown) => {
+    void host.debug.log('[pty] event listener failed', String(error))
+  }
+  const output = createPtyEventRouter<string>(receive =>
+    listenAdapter<PtyOutputPayload>('pty:output', p => receive(p.id, p.data)), reportPtyListenerError)
+  const exit = createPtyEventRouter<number>(receive =>
+    listenAdapter<PtyExitPayload>('pty:exit', p => receive(p.id, p.exitCode)), reportPtyListenerError)
+  const viewport = createPtyEventRouter<TerminalViewportState>(receive =>
+    listenAdapter<PtyViewportStatePayload>('pty:viewport-state', p => receive(p.id, p.state)), reportPtyListenerError)
   const ported: Record<string, unknown> = {
     platform,
     get systemVersion() { return tauriSystemVersion },
@@ -1261,7 +1272,7 @@ function createTauriHost(): BatAppAPI {
           })
         }
         if (key === 'listSessions') {
-          return (cwd: string, agentKind?: 'claude' | 'codex') =>
+          return (cwd: string, agentKind?: SdkRuntimeFamily) =>
             getInvoke()<unknown>('claude_list_sessions', { cwd, agentKind })
         }
         if (key === 'scanSkills') {
@@ -1654,15 +1665,14 @@ function createTauriHost(): BatAppAPI {
       restart: (id: string, cwd: string, shell?: string) =>
         getInvoke()<boolean>('pty_restart', { id, cwd, shell }),
       getCwd: (id: string) => getInvoke()<string | null>('pty_get_cwd', { id }),
-      onOutput: (callback: (id: string, data: string) => void) =>
-        listenAdapter<PtyOutputPayload>('pty:output', p => callback(p.id, p.data)),
-      onExit: (callback: (id: string, exitCode: number) => void) =>
-        listenAdapter<PtyExitPayload>('pty:exit', p => callback(p.id, p.exitCode)),
-      onViewportState: (callback: (id: string, state: TerminalViewportState) => void) =>
-        listenAdapter<PtyViewportStatePayload>(
-          'pty:viewport-state',
-          p => callback(p.id, p.state),
-        ),
+      onOutput: output.all,
+      onOutputFor: output.terminal,
+      onWorkerOutput: output.worker,
+      onExit: exit.all,
+      onExitFor: exit.terminal,
+      onWorkerExit: exit.worker,
+      onViewportState: viewport.all,
+      onViewportStateFor: viewport.terminal,
     },
   }
 

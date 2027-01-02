@@ -14,6 +14,8 @@ import { CLAUDE_EFFORT_MODES, CODEX_APPROVAL_POLICIES, CODEX_SANDBOX_MODES, EFFO
 import { normalizeAgentParams } from '../types/agent-profiles'
 import { settingsStore, useSettings } from '../stores/settings-store'
 import { workspaceStore } from '../stores/workspace-store'
+import { previews } from '../utils/terminal-preview'
+import { isPanelFindTarget } from '../utils/panel-find'
 import { shallowEqual } from '../stores/use-store'
 import { getAgentPreset, type AgentPresetId } from '../types/agent-presets'
 import { LinkedText, FilePreviewModal } from './PathLinker'
@@ -60,6 +62,8 @@ import { buildAgentTaskTree, findAgentNode, formatAgentNodeElapsed, summarizeAge
 import { bindPanelActiveEvent, usePanelActivation, usePanelActiveEffect, usePanelVisibleEffect, type PanelActivation } from '../utils/panel-activation'
 import { prepareFilePickerResults, type FilePickerSearchEntry } from '../utils/file-picker-search'
 import { buildTranscriptHandoffPrompt, codexPermissionsForClaudeHandoff, type TranscriptSnapshot } from '../utils/agent-context-transfer'
+import { apiVersionOfPreset, defaultPresetForRuntime, isPresetEnabled, isWorktreePreset, providerOfPreset, sdkRuntimeFamilyOfPreset, type ProviderId, type SdkRuntimeFamily } from '../../../shared/providers.mjs'
+import { sessionUsageProvider } from '../providers/account-routing'
 
 interface SessionMeta {
   model?: string
@@ -202,8 +206,8 @@ export interface ClaudeAgentPanelProps {
   showToolMsg?: boolean
   showThinkingMsg?: boolean
   isRemoteConnected?: boolean
-  targetAgent?: 'claude' | 'codex'
-  onRequestLogin?: (kind: 'claude' | 'codex') => void
+  targetAgent?: SdkRuntimeFamily
+  onRequestLogin?: (kind: ProviderId) => void
 }
 
 interface AttachedImage {
@@ -298,9 +302,9 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   const { t, i18n } = useTranslation()
   // Determine backend/session flavor from agentPreset
   const terminal = workspaceStore.getState().terminals.find(t => t.id === sessionId)
-  const isCodexSession = targetAgent === 'codex' || terminal?.agentPreset === 'codex-agent'
-  const isV2Session = terminal?.agentPreset === 'claude-code-v2'
-  const isWorktreeSession = terminal?.agentPreset === 'claude-code-worktree'
+  const isCodexSession = targetAgent === 'codex' || sdkRuntimeFamilyOfPreset(terminal?.agentPreset) === 'codex'
+  const isV2Session = apiVersionOfPreset(terminal?.agentPreset) === 'v2'
+  const isWorktreeSession = isWorktreePreset(terminal?.agentPreset)
   const normalizedAgentParams = normalizeAgentParams(terminal?.agentPreset, terminal?.agentParams)
   const [messages, setMessages] = useState<MessageItem[]>([])
   // Per-tool render-helper cache. Avoids rerunning regex/split over large
@@ -391,16 +395,19 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // Host-wide usage poll (one poller per host, active account) keeps the 5h/7d
   // statusline items fresh while idle; mid-turn rate_limit_events still
   // overwrite with the latest API-reported numbers. Provider follows the
-  // session: codex sessions show the codex account's windows, not Claude's.
+  // session: codex sessions show the codex account's windows, not Claude's,
+  // and providers that report no usage (e.g. Fugu) show none.
+  const usageProvider = sessionUsageProvider(terminal?.agentPreset, isCodexSession ? 'codex' : 'claude')
   useEffect(() => {
+    if (!usageProvider) return
     const apply = () => {
-      const snap = getHostUsageSnapshot(isCodexSession ? 'codex' : 'claude')
+      const snap = getHostUsageSnapshot(usageProvider)
       if (!snap) return
       setRateLimits(prev => rateLimitsFromHostUsage(snap, prev))
     }
     apply()
     return subscribeHostUsage(apply)
-  }, [isCodexSession])
+  }, [usageProvider])
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([])
   const [availableEfforts, setAvailableEfforts] = useState<string[]>(() => [...EFFORT_LEVELS])
   const [availableCodexSandboxModes, setAvailableCodexSandboxModes] = useState<string[]>(() => [...CODEX_SANDBOX_MODES])
@@ -534,6 +541,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   }, [])
   const [isResumingHistory, setIsResumingHistory] = useState(false)
   const [isTransferringToCodex, setIsTransferringToCodex] = useState(false)
+  const canTransferToCodex = useSettings(s => isPresetEnabled(defaultPresetForRuntime('codex'), s.providers, settingsStore.providerToggleOptions()))
   const [activePlanFile, setActivePlanFile] = useState<string | null>(null)
   const [planFileTitle, setPlanFileTitle] = useState<string | null>(null)
   const [planFileTrigger, setPlanFileTrigger] = useState(0)
@@ -1922,6 +1930,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
           }
         }
         const historyItems = dedupeMessagesById(mainItems)
+        previews.seedHistory(sessionId, historyItems)
         const archiveHistoryItems = transcriptArchivePrefix(historyItems)
         const liveHistoryItems = historyItems.slice(archiveHistoryItems.length)
         if (historyItems.length > 0 || loadedFromArchiveRef.current === 0) {
@@ -2235,6 +2244,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         const existingState = await host.claude.getSessionState(sessionId).catch(() => null)
         if (cancelled || !existingState) return
         const existingMessages = normalizeMessageItems(existingState.messages)
+        previews.seedHistory(sessionId, existingMessages)
         if (typeof existingState.historyBefore === 'number') setHistoryBefore(existingState.historyBefore)
         historyLoadedRef.current = true
         setIsResumingHistory(false)
@@ -2348,8 +2358,8 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       const terminalState = workspaceStore.getState().terminals.find(t => t.id === sessionId)
       const savedSdkSessionId = terminalState?.sdkSessionId
       const savedModel = normalizeClaudeModelSelection(terminalState?.model)
-      const apiVersion = terminalState?.agentPreset === 'claude-code-v2' ? 'v2' as const : 'v1' as const
-      const useWorktree = terminalState?.agentPreset === 'claude-code-worktree' || !!terminalState?.worktreePath
+      const apiVersion = apiVersionOfPreset(terminalState?.agentPreset)
+      const useWorktree = isWorktreePreset(terminalState?.agentPreset) || !!terminalState?.worktreePath
       const globalSettings = settingsStore.getSettings()
       const effectiveModel = normalizeClaudeModelSelection(currentModel || savedModel || globalSettings.defaultClaudeModel)
       const effectiveEffortMode = effortLevel || globalSettings.defaultEffort || 'high'
@@ -2844,7 +2854,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
 
   // Focus textarea when active without reconciling the full message timeline.
   const focusActiveTextarea = useCallback(() => {
-    textareaRef.current?.focus()
+    if (!isPanelFindTarget(document.activeElement)) textareaRef.current?.focus()
   }, [])
   usePanelActiveEffect(activation, focusActiveTextarea)
 
@@ -2976,7 +2986,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       setAttachedImages([])
     }
 
-    const newTerminal = workspaceStore.addTerminal(workspaceId, 'claude-code' as AgentPresetId)
+    const newTerminal = workspaceStore.addTerminal(workspaceId, defaultPresetForRuntime('claude'))
     dlog(`${tag} newTerminal=${newTerminal.id.slice(0, 8)}`)
     workspaceStore.setTerminalSdkSessionId(newTerminal.id, result.newSdkSessionId)
     if (currentModel) {
@@ -3001,6 +3011,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       || isCodexSession
       || isStreaming
       || isTransferringToCodex
+      || !canTransferToCodex
       || !workspaceId
     ) return
 
@@ -3020,7 +3031,8 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
       const model = settings.defaultCodexModel || undefined
       const effort = settings.defaultCodexEffort || 'high'
       const handoffPermissions = codexPermissionsForClaudeHandoff(permissionMode)
-      const target = workspaceStore.addTerminal(workspaceId, 'codex-agent' as AgentPresetId, {
+      const codexPreset = defaultPresetForRuntime('codex')
+      const target = workspaceStore.addTerminal(workspaceId, codexPreset, {
         id: uuidv4(),
         cwd: snapshot.cwd,
         focus: false,
@@ -3037,7 +3049,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
         cwd: snapshot.cwd,
         model,
         effort,
-        agentPreset: 'codex-agent',
+        agentPreset: codexPreset,
         codexSandboxMode: handoffPermissions.sandboxMode,
         codexApprovalPolicy: handoffPermissions.approvalPolicy,
       }) as { sdkSessionId?: string } | null
@@ -3061,7 +3073,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
     } finally {
       setIsTransferringToCodex(false)
     }
-  }, [isCodexSession, isRemoteConnected, isStreaming, isTransferringToCodex, permissionMode, sessionId, t, workspaceId])
+  }, [canTransferToCodex, isCodexSession, isRemoteConnected, isStreaming, isTransferringToCodex, permissionMode, sessionId, t, workspaceId])
 
   const handleRewindToPrompt = useCallback(async (promptIndex: number, _promptCount: number) => {
     const target = allMessages.filter(item => !isToolCall(item) && item.role === 'user')[promptIndex]
@@ -3305,7 +3317,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
           id: `sys-login-${Date.now()}`, sessionId, role: 'system' as const,
           content: 'Opening Claude login...', timestamp: Date.now(),
         }])
-        onRequestLogin('claude')
+        onRequestLogin(providerOfPreset(terminal?.agentPreset) ?? providerOfPreset(defaultPresetForRuntime('claude'))!)
       } else {
         setMessages(prev => [...prev, {
           id: `sys-login-err-${Date.now()}`, sessionId, role: 'system' as const,
@@ -4055,7 +4067,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
 
   // Auto-focus permission card when it appears or when panel becomes active again.
   const focusActivePermission = useCallback(() => {
-    if (pendingPermission && permissionCardRef.current) {
+    if (pendingPermission && permissionCardRef.current && !isPanelFindTarget(document.activeElement)) {
       permissionCardRef.current.focus()
     }
   }, [pendingPermission])
@@ -4074,6 +4086,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
   // controller so workspace switches do not re-render the message history.
   const bindActiveKeyboard = useCallback(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (isPanelFindTarget(e.target)) return
       // Ctrl+P: open file picker
       if ((e.ctrlKey || e.metaKey) && e.key === 'p') {
         e.preventDefault()
@@ -6048,12 +6061,12 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
           }}
           onPaste={handlePaste}
           placeholder={isInterrupted
-            ? 'Type to continue, Esc to stop...'
+            ? t('claude.placeholderInterrupted')
             : isStreaming
-              ? 'Press Esc to pause, double-Esc to stop...'
+              ? t('claude.placeholderStreaming')
               : isCodexSession
-                ? 'Type a message to Codex...'
-                : 'Type a message... (Enter to send, Shift+Tab to switch mode)'}
+                ? t('claude.placeholderCodex')
+                : t('claude.placeholderDefault')}
           disabled={false}
           rows={2}
         />
@@ -6100,9 +6113,9 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
             {(isCodexSession || !isV2Session) && (
               <button type="button" className="claude-status-btn claude-session-reload"
                 disabled={reloadPending || sessionMeta?.runtimeStatus === 'reloading'}
-                title="Stop the current agent and restart with fresh MCP settings; preserve the conversation (/bat-reload)"
+                title={t('claude.reloadAgentHint')}
                 onClick={() => void reloadSession()}>
-                {reloadPending || sessionMeta?.runtimeStatus === 'reloading' ? 'Reloading…' : '↻ Reload'}
+                {reloadPending || sessionMeta?.runtimeStatus === 'reloading' ? t('claude.reloadingAgent') : `↻ ${t('claude.reloadAgent')}`}
               </button>
             )}
             {isCodexSession && (
@@ -6111,20 +6124,22 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
                   className="claude-effort-select"
                   value={codexSandboxMode}
                   onChange={handleCodexSandboxModeChange}
-                  title="Codex sandbox mode"
+                  title={t('claude.sandboxMode')}
+                  aria-label={t('claude.sandboxMode')}
                 >
                   {codexSandboxModeOptions.map(mode => (
-                    <option key={mode} value={mode}>sandbox: {mode}</option>
+                    <option key={mode} value={mode}>{t('claude.sandboxOption', { mode })}</option>
                   ))}
                 </select>
                 <select
                   className="claude-effort-select"
                   value={codexApprovalPolicy}
                   onChange={handleCodexApprovalPolicyChange}
-                  title="Codex approval policy"
+                  title={t('claude.approvalPolicy')}
+                  aria-label={t('claude.approvalPolicy')}
                 >
                   {codexApprovalPolicyOptions.map(policy => (
-                    <option key={policy} value={policy}>approval: {policy}</option>
+                    <option key={policy} value={policy}>{t('claude.approvalOption', { policy })}</option>
                   ))}
                 </select>
               </>
@@ -6179,7 +6194,7 @@ const ClaudeAgentPanelContent = memo(function ClaudeAgentPanelContent({ sessionI
           </div>
 
           <div className="claude-input-actions">
-            {isTauri() && !isRemoteConnected && !isCodexSession && hasSdkSession && allMessages.length > 0 && (
+            {canTransferToCodex && isTauri() && !isRemoteConnected && !isCodexSession && hasSdkSession && allMessages.length > 0 && (
               <button
                 className="claude-fork-btn"
                 onClick={handleTransferToCodex}

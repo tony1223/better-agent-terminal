@@ -6,6 +6,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebglAddon } from '@xterm/addon-webgl'
+import { isFindShortcut, isPanelFindTarget, registerSearchTerminal } from '../utils/panel-find'
 import { workspaceStore } from '../stores/workspace-store'
 import { settingsStore } from '../stores/settings-store'
 import type { AgentPresetId } from '../types/agent-presets'
@@ -23,6 +24,7 @@ import {
   shouldTraceTerminalKeyEvent,
   shouldUseDirectTerminalKeyInput,
 } from '../utils/terminal-key-input'
+import { panelOfPreset, supportsPtyImagePaste } from '../../../shared/providers.mjs'
 import '@xterm/xterm/css/xterm.css'
 
 const dlog = (...args: unknown[]) => host.debug.log(...args)
@@ -60,7 +62,8 @@ function getWindowsBuildNumber(): number | undefined {
 }
 
 function isClaudeCliPreset(agentPreset?: AgentPresetId): boolean {
-  return agentPreset === 'claude-cli' || agentPreset === 'claude-cli-worktree' || agentPreset === 'claude-cli-agent'
+  const panel = panelOfPreset(agentPreset)
+  return panel === 'claude-cli' || panel === 'claude-cli-agent'
 }
 
 function isTerminalKeyboardEventTarget(container: HTMLElement, target: EventTarget | null): boolean {
@@ -86,7 +89,7 @@ export const TerminalPanel = memo(function TerminalPanel({
   const hasBeenFocusedRef = useRef(false)
   const isActiveRef = useRef(isActive)
   const doResizeRef = useRef<(() => void) | null>(null)
-  const supportsImagePaste = agentPreset === 'codex-cli' || isClaudeCliPreset(agentPreset)
+  const supportsImagePaste = supportsPtyImagePaste(agentPreset)
   const isClaudeCliTerminal = isClaudeCliPreset(agentPreset)
   const ptyReadyRef = useRef(ptyReady)
   const ptyInputRef = useRef<PtyInputWriter | null>(null)
@@ -125,10 +128,7 @@ export const TerminalPanel = memo(function TerminalPanel({
   }, [terminalId])
 
   useEffect(() => {
-    return host.pty.onViewportState((id: string, state: TerminalViewportState) => {
-      if (id !== terminalId) return
-      setViewportState(state)
-    })
+    return host.pty.onViewportStateFor(terminalId, setViewportState)
   }, [terminalId])
 
   useEffect(() => {
@@ -395,7 +395,7 @@ export const TerminalPanel = memo(function TerminalPanel({
         requestAnimationFrame(() => {
           terminal.clearTextureAtlas()
           terminal.refresh(0, terminal.rows - 1)
-          terminal.focus()
+          if (!isPanelFindTarget(document.activeElement)) terminal.focus()
 
           // Full-screen TUIs (Claude/Codex/etc.) on the alternate buffer can return
           // from display:none with stale geometry: when the panel is re-shown at the
@@ -548,6 +548,7 @@ export const TerminalPanel = memo(function TerminalPanel({
       const container = containerRef.current
       if (!container || !isActiveRef.current || !ptyReadyRef.current) return
       if (!isTerminalKeyboardEventTarget(container, event.target)) return
+      if (isFindShortcut(event, true)) return
 
       if (imeComposing && event.key === 'Enter') {
         event.preventDefault()
@@ -593,6 +594,7 @@ export const TerminalPanel = memo(function TerminalPanel({
     window.addEventListener('keydown', handleNativeTerminalKeydown, true)
 
     terminal.open(containerRef.current)
+    registerSearchTerminal(terminal)
 
     // The DOM renderer lays a row out with the browser's text flow, so a run
     // that falls back to a second CJK font (Japanese 弾/顔 next to Traditional
@@ -696,37 +698,8 @@ export const TerminalPanel = memo(function TerminalPanel({
       })
     }
 
-    // Fix IME textarea position - force it to bottom left
-    const fixImePosition = () => {
-      const textarea = containerRef.current?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement
-      if (textarea) {
-        textarea.style.position = 'fixed'
-        textarea.style.bottom = '80px'
-        textarea.style.left = '220px'
-        textarea.style.top = 'auto'
-        textarea.style.width = '1px'
-        textarea.style.height = '20px'
-        textarea.style.opacity = '0'
-        textarea.style.zIndex = '10'
-      }
-    }
-
-    // Use MutationObserver to keep fixing position when xterm.js changes it
-    let mutationCount = 0
-    const observer = new MutationObserver(() => {
-      mutationCount++
-      if (mutationCount <= 20 || mutationCount % 100 === 0) {
-        dlog(`[render] MutationObserver #${mutationCount} terminal=${terminalId}`)
-      }
-      fixImePosition()
-    })
-
-    const textarea = containerRef.current?.querySelector('.xterm-helper-textarea')
-    if (textarea) {
-      observer.observe(textarea, { attributes: true, attributeFilter: ['style'] })
-      fixImePosition()
-    }
-
+    // panels.css owns the IME anchor. Rewriting its inline style in a
+    // MutationObserver would fight xterm during composition.
     terminalRef.current = terminal
     fitAddonRef.current = fitAddon
     setTerminalReady(true)
@@ -883,13 +856,11 @@ export const TerminalPanel = memo(function TerminalPanel({
       } else {
         terminal.write(data)
       }
-      // Update activity time when there's output
-      workspaceStore.updateTerminalActivity(terminalId)
+      // App's global listener updates activity once, including inactive tabs.
     }
     let outputHydrated = false
     const pendingOutput: string[] = []
-    const unsubscribeOutput = host.pty.onOutput((id, data) => {
-      if (id !== terminalId) return
+    const unsubscribeOutput = host.pty.onOutputFor(terminalId, (data: string) => {
       if (!outputHydrated) {
         pendingOutput.push(data)
         return
@@ -952,12 +923,10 @@ export const TerminalPanel = memo(function TerminalPanel({
     void hydrateScrollback()
 
     // Handle terminal exit
-    const unsubscribeExit = host.pty.onExit((id, exitCode) => {
-      if (id === terminalId) {
-        terminal.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`)
-        if (settingsStore.getCloseTerminalAfterProcessExit()) {
-          onClose?.(terminalId)
-        }
+    const unsubscribeExit = host.pty.onExitFor(terminalId, (exitCode: number) => {
+      terminal.write(`\r\n\x1b[90m[Process exited with code ${exitCode}]\x1b[0m\r\n`)
+      if (settingsStore.getCloseTerminalAfterProcessExit()) {
+        onClose?.(terminalId)
       }
     })
 
@@ -1023,7 +992,6 @@ export const TerminalPanel = memo(function TerminalPanel({
       if (readySizeRaf !== null) cancelAnimationFrame(readySizeRaf)
       if (refreshRaf !== null) cancelAnimationFrame(refreshRaf)
       resizeObserver.disconnect()
-      observer.disconnect()
       if (xtermTextarea) {
         xtermTextarea.removeEventListener('compositionstart', onCompositionStart)
         xtermTextarea.removeEventListener('compositionend', onCompositionEnd)

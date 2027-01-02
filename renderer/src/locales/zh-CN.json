@@ -1,5 +1,12 @@
 {
   "common": {
+    "findTerminal": "搜索终端输出",
+    "findMessages": "搜索已加载的对话",
+    "findPrevious": "上一个",
+    "findNext": "下一个",
+    "findNoMatches": "无结果",
+    "terminalScope": "终端",
+    "messageScope": "对话",
     "mailDropFailed": "无法附加邮件。每次最多可拖入 10 封 .msg 或 .eml，每封上限 64 MiB。也可以先将邮件保存为文件再拖入。",
     "page": "页数",
     "nextPage": "下一页",
@@ -42,6 +49,8 @@
     "noMatches": "没有符合的终端类型"
   },
   "settings": {
+    "providerLocalHint": "这里仅调整本机设置。远程会话可用的提供商由远程主机决定。",
+    "providerSaveError": "无法保存提供商设置，请重试。",
     "autoResumeAfterRateLimit": "5H/7D额度恢复后自动继续",
     "autoResumeAfterRateLimitHint": "默认关闭。Claude 与 Codex Agent 因额度限制中断后，主机持续运行时会在报告的重置时间到达后自动继续。手动发送消息、停止对话或关闭此设置会取消等待。远程对话请在主机设置。",
     "allowFastMode": "允许使用 Fast 模式",
@@ -50,7 +59,12 @@
     "tabGeneral": "常规",
     "tabAgent": "Agent",
     "tabRemote": "远程",
-    "tabAccounts": "账号",
+    "tabProviders": "提供商",
+    "providersTitle": "Agent 提供商",
+    "providersHint": "停用后，BAT 会隐藏该提供商的新建会话选项，停止查询用量和自动安装运行环境。现有会话会保留。",
+    "providerSessionTypes": "{{types}}",
+    "providerDisabledHint": "新建会话时不显示该提供商。",
+    "providerLastEnabled": "至少要启用一个提供商。",
     "tabRuntime": "运行环境",
     "tabAdvanced": "高级",
     "runtimeManager": "运行环境管理器",
@@ -357,6 +371,7 @@
     "accountRemoteLoginAction": "在 {{host}} 上登录…",
     "accountRemoteLoginChecking": "正在确认远程登录支持…",
     "accountRemoteLoginUnsupported": "此主机版本不支持远程登录。请更新主机上的 Better Agent Terminal，或直接从主机终端登录。",
+    "accountApiKeyHint": "此提供方使用 API 密钥，请在设置中配置。",
     "accountLoggingIn": "登录中…请在浏览器完成登录",
     "accountCancelLogin": "取消",
     "remoteHostFallback": "远程主机",
@@ -550,6 +565,14 @@
     "daysAgo": "{{count}} 天前"
   },
   "claude": {
+    "placeholderCodex": "向 Codex 发送消息…",
+    "reloadAgent": "重新加载",
+    "reloadingAgent": "加载中…",
+    "reloadAgentHint": "使用最新 MCP 设置重启 Agent 并保留当前对话（/bat-reload）",
+    "sandboxMode": "Codex 沙箱模式",
+    "approvalPolicy": "Codex 审批策略",
+    "sandboxOption": "沙箱 · {{mode}}",
+    "approvalOption": "审批 · {{policy}}",
     "remoteHistoryUnavailable": "无法加载这段历史，已保留当前内容。请确认远程主机已更新。",
     "remoteDetail": "查看完整数据",
     "previousPart": "上一段",
@@ -749,5 +772,10 @@
     "imageAttached": "已附加图片",
     "removeImage": "移除图片",
     "hint": "Ctrl+Enter 发送 · Ctrl+V 粘贴图片 · ↑↓ 浏览历史"
+  },
+  "providers": {
+    "disabledTitle": "{{provider}} 已停用",
+    "disabledMessage": "会话已保留。你可以在这里重新启用提供商以继续对话，也可以前往“设置 → 提供商”管理。",
+    "enable": "启用 {{provider}}"
   }
 }

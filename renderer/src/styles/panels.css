@@ -1,15 +1,20 @@
 /* Main Panel */
 .main-panel {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
 .main-panel-header {
-  display: flex;
+  position: relative;
+  container: panel-header / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto auto;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border-color);
@@ -17,6 +22,7 @@
 
 .msg-filter-bar {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 4px;
 }
@@ -55,11 +61,19 @@
 }
 
 .main-panel-title {
+  min-width: 0;
+  overflow: hidden;
   font-size: 13px;
   font-weight: 500;
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.main-panel-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Dynamic agent terminal title color */
@@ -102,7 +116,11 @@
 }
 
 .main-panel-actions {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 8px;
 }
@@ -126,39 +144,96 @@
   color: var(--danger-color);
 }
 
+.panel-find-toggle {
+  display: inline-flex;
+  align-items: center;
+}
+
+.panel-find-toggle[aria-expanded="true"] {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.panel-find {
+  position: absolute;
+  z-index: 24;
+  top: calc(100% + 5px);
+  right: 8px;
+  width: min(416px, calc(100% - 16px));
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px;
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
+}
+
+.panel-find input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 13px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+}
+
+.panel-find input:focus {
+  outline: 1px solid var(--accent-color);
+}
+
+.panel-find-count {
+  padding: 0 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.panel-find .action-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 3px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.panel-find .action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+::highlight(bat-search) {
+  background-color: #ffe79c;
+  color: #241907;
+}
+
+::highlight(bat-current-search) {
+  background-color: #ff9a42;
+  color: #211103;
+}
+
 .main-panel-content {
   flex: 1;
   overflow: hidden;
 }
 
-@media (max-width: 700px), (pointer: coarse) and (max-width: 900px) {
-  .main-panel-header {
-    flex-wrap: wrap;
-    align-content: flex-start;
-    gap: 6px;
-    padding: 7px 8px;
-  }
-
+/* Sidebars can leave a narrow panel even on a wide desktop. */
+@container panel-header (max-width: 580px) {
   .main-panel-title {
-    min-width: 0;
-    flex: 1 1 calc(100% - 96px);
-  }
-
-  .main-panel-title > span:last-child {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    grid-column: 1 / 3;
   }
 
   .main-panel-actions {
-    flex: 0 0 auto;
     gap: 4px;
   }
 
   .msg-filter-bar {
-    order: 3;
-    flex: 1 0 100%;
+    grid-column: 1 / -1;
+    grid-row: 2;
     min-width: 0;
     overflow-x: auto;
     padding-bottom: 1px;
@@ -213,6 +288,19 @@
   overflow-wrap: anywhere;
 }
 
+.provider-disabled-panel .terminal-runtime-error-title {
+  color: var(--text-primary);
+}
+
+.provider-disabled-panel .terminal-runtime-error-message {
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.provider-disabled-panel [role="alert"] {
+  color: var(--danger-color);
+}
+
 .terminal-runtime-error-retry {
   background: var(--bg-tertiary);
   border: 1px solid var(--border-color);
@@ -251,6 +339,14 @@
   overflow: hidden;
   flex-shrink: 0;
   min-height: 180px;
+}
+
+/* Preserve the saved height on roomy windows. On short agent panels leave
+   space for the timeline, draft and send controls without persisting a resize. */
+.workspace-view:has(.terminal-wrapper.active .claude-agent-panel) .thumbnail-bar {
+  --available-preview-height: max(104px, calc(100% - 456px));
+  min-height: min(180px, var(--available-preview-height));
+  max-height: var(--available-preview-height);
 }
 
 .thumbnail-bar-header {
@@ -330,9 +426,14 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 4px 8px;
   background: var(--bg-secondary);
   font-size: 11px;
+}
+
+.thumbnail-header .activity-indicator {
+  flex-shrink: 0;
 }
 
 .thumbnail.active .thumbnail-header {
@@ -341,8 +442,15 @@
 
 .thumbnail-title {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 4px;
+}
+
+.thumbnail-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Dynamic agent terminal title color */
@@ -354,11 +462,16 @@
   flex: 1;
   padding: 4px 8px;
   font-family: 'Consolas', 'Monaco', monospace;
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
   white-space: pre;
   line-height: 1.3;
+}
+
+.thumbnail.agent-terminal .thumbnail-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Thumbnail drag-and-drop */
@@ -521,7 +634,8 @@
   box-sizing: border-box;
 }
 
-/* Fix IME candidate box position - force it to bottom left */
+/* Keep a focusable IME anchor with a nonzero box in WebView2. Only the
+   helper's paint is hidden. xterm still renders its own composition text. */
 .terminal-panel .xterm-helper-textarea {
   position: fixed !important;
   bottom: 60px !important;
@@ -532,6 +646,13 @@
   height: 20px !important;
   font-size: 14px !important;
   z-index: 10 !important;
+  background: transparent !important;
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  color: transparent !important;
+  caret-color: transparent !important;
+  pointer-events: none;
 }
 
 

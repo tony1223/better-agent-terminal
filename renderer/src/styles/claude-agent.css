@@ -347,7 +347,7 @@
   flex: 1;
   position: relative;
   display: flex;
-  min-height: 120px;
+  min-height: min(120px, 20%);
   overflow: hidden;
 }
 
@@ -1994,12 +1994,15 @@
 .claude-input-area {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
+  max-height: max(148px, 64%);
   margin: 0 12px 0;
   border: 1px solid var(--border-color);
   border-bottom: none;
   border-radius: var(--radius-md) var(--radius-md) 0 0;
   background: var(--bg-secondary);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   transition: border-color 0.15s;
 }
 
@@ -2039,6 +2042,8 @@
 /* Footer row inside the input box */
 .claude-input-footer {
   display: flex;
+  flex-shrink: 0;
+  gap: 6px;
   align-items: center;
   justify-content: space-between;
   padding: 2px 6px 6px;
@@ -2047,16 +2052,33 @@
 
 .claude-input-controls {
   display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   font-family: 'Cascadia Code', 'SF Mono', Consolas, monospace;
   font-size: calc(var(--claude-font-size) - 2px);
   color: var(--text-secondary);
-  overflow: hidden;
+  /* Keep session controls reachable when the notes panel is open. */
+  max-height: 106px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+
+.claude-input-controls > * {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.claude-input-controls .claude-status-btn {
+  height: auto;
+  min-height: 22px;
 }
 
 .claude-input-actions {
   display: flex;
+  align-self: flex-end;
+  flex-shrink: 0;
   align-items: center;
   gap: 6px;
 }
@@ -3004,6 +3026,8 @@ button.codex-media-mode:hover {
 
 .claude-statusline {
   display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
   align-items: center;
   justify-content: space-between;
   padding: 3px 12px;

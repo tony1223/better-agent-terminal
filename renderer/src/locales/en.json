@@ -1,5 +1,12 @@
 {
   "common": {
+    "findTerminal": "Find in terminal output",
+    "findMessages": "Find in loaded messages",
+    "findPrevious": "Previous match",
+    "findNext": "Next match",
+    "findNoMatches": "No results",
+    "terminalScope": "Terminal",
+    "messageScope": "Messages",
     "mailDropFailed": "Could not attach the email. Drop up to 10 .msg or .eml files, each 64 MiB or smaller. You can also save the email first and drag the file here.",
     "page": "Page",
     "nextPage": "Next",
@@ -47,6 +54,8 @@
   },
 
   "settings": {
+    "providerLocalHint": "These settings apply to this computer. Remote sessions use the providers enabled on their host.",
+    "providerSaveError": "Could not save the provider setting. Try again.",
     "autoResumeAfterRateLimit": "Automatically continue after 5H/7D usage limits reset",
     "autoResumeAfterRateLimitHint": "Off by default. Claude and Codex Agent conversations interrupted by a usage limit continue after the reported reset time while the host is running. Sending a message, stopping the conversation, or disabling this setting cancels the wait. Configure this on the host for remote conversations.",
     "allowFastMode": "Allow Fast mode",
@@ -55,7 +64,12 @@
     "tabGeneral": "General",
     "tabAgent": "Agent",
     "tabRemote": "Remote",
-    "tabAccounts": "Accounts",
+    "tabProviders": "Providers",
+    "providersTitle": "Agent providers",
+    "providersHint": "Turning off a provider hides its new session options and stops usage checks and automatic runtime installs. Existing sessions are kept.",
+    "providerSessionTypes": "{{types}}",
+    "providerDisabledHint": "Hidden from the new session menu.",
+    "providerLastEnabled": "At least one provider must stay enabled.",
     "tabRuntime": "Runtime",
     "tabAdvanced": "Advanced",
     "runtimeManager": "Runtime Manager",
@@ -372,6 +386,7 @@
     "accountRemoteLoginAction": "Sign in on {{host}}…",
     "accountRemoteLoginChecking": "Checking remote sign-in support…",
     "accountRemoteLoginUnsupported": "This host version does not support remote sign-in. Update Better Agent Terminal on the host, or sign in from its terminal.",
+    "accountApiKeyHint": "This provider uses an API key. Set it in Settings.",
     "accountLoggingIn": "Signing in… complete it in your browser",
     "accountCancelLogin": "Cancel",
     "remoteHostFallback": "remote host",
@@ -579,6 +594,14 @@
   },
 
   "claude": {
+    "placeholderCodex": "Message Codex…",
+    "reloadAgent": "Reload",
+    "reloadingAgent": "Reloading…",
+    "reloadAgentHint": "Restart the agent with the latest MCP settings and keep this conversation (/bat-reload)",
+    "sandboxMode": "Codex sandbox mode",
+    "approvalPolicy": "Codex approval policy",
+    "sandboxOption": "Sandbox · {{mode}}",
+    "approvalOption": "Approval · {{policy}}",
     "remoteHistoryUnavailable": "Couldn’t load this part of the history. Existing messages were kept. Check that the remote host is up to date.",
     "remoteDetail": "View full data",
     "previousPart": "Previous part",
@@ -780,5 +803,10 @@
     "imageAttached": "Image attached",
     "removeImage": "Remove image",
     "hint": "Ctrl+Enter to send \u00b7 Paste images with Ctrl+V \u00b7 \u2191\u2193 history"
+  },
+  "providers": {
+    "disabledTitle": "{{provider}} is disabled",
+    "disabledMessage": "This session is saved. Enable the provider to continue here or manage it in Settings → Providers.",
+    "enable": "Enable {{provider}}"
   }
 }

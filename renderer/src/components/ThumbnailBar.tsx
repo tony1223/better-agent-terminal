@@ -62,6 +62,7 @@ export function ThumbnailBar({
   const addMenuPopupRef = useRef<HTMLDivElement>(null)
   const addBtnRef = useRef<HTMLButtonElement>(null)
   const thumbnailListRef = useRef<HTMLDivElement>(null)
+  const activeThumbnailRef = useRef<HTMLDivElement>(null)
   const middlePanRef = useRef<{ startX: number; startScrollLeft: number } | null>(null)
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const pointerDragRef = useRef<{
@@ -72,6 +73,30 @@ export function ThumbnailBar({
     dragging: boolean
   } | null>(null)
   const suppressClickRef = useRef(false)
+
+  // Only move the strip on selection or width changes. Output and vertical
+  // resizes must leave users free to scroll over to a different preview.
+  useLayoutEffect(() => {
+    const list = thumbnailListRef.current
+    const item = activeThumbnailRef.current
+    if (!isActive || collapsed || !list || !item || terminals.length < 2) return
+    let previousWidth = 0
+    const reveal = () => {
+      const width = list.clientWidth
+      if (width === previousWidth) return
+      previousWidth = width
+      if (!width || list.scrollWidth <= width) return
+      const bounds = item.getBoundingClientRect()
+      const left = bounds.left - list.getBoundingClientRect().left
+      const gap = Math.max(0, Math.min(6, (width - bounds.width) / 2))
+      if (left < gap || bounds.width >= width) list.scrollLeft += left - gap
+      else if (left + bounds.width + gap > width) list.scrollLeft += left + bounds.width + gap - width
+    }
+    reveal()
+    const observer = new ResizeObserver(reveal)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [isActive, collapsed, focusedTerminalId, terminals.length])
 
   useEffect(() => {
     if (isActive) return
@@ -439,6 +464,7 @@ export function ThumbnailBar({
         {terminals.map(terminal => (
           <div
             key={terminal.id}
+            ref={terminal.id === focusedTerminalId ? activeThumbnailRef : undefined}
             data-thumbnail-id={terminal.id}
             onPointerDown={(e) => handlePointerDown(e, terminal.id)}
             onPointerMove={handlePointerMove}

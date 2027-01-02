@@ -1,5 +1,12 @@
 {
   "common": {
+    "findTerminal": "搜尋終端輸出",
+    "findMessages": "搜尋已載入的對話",
+    "findPrevious": "上一筆",
+    "findNext": "下一筆",
+    "findNoMatches": "無結果",
+    "terminalScope": "終端",
+    "messageScope": "對話",
     "mailDropFailed": "無法附加郵件。每次最多可拖入 10 封 .msg 或 .eml，每封上限 64 MiB。也可以先把郵件存成檔案再拖入。",
     "page": "頁數",
     "nextPage": "下一頁",
@@ -47,6 +54,8 @@
   },
 
   "settings": {
+    "providerLocalHint": "這裡只調整本機設定。遠端工作階段可使用的供應商由遠端主機決定。",
+    "providerSaveError": "無法儲存供應商設定，請再試一次。",
     "autoResumeAfterRateLimit": "5H/7D額度恢復後自動繼續",
     "autoResumeAfterRateLimitHint": "預設關閉。Claude 與 Codex Agent 因額度限制中斷後，主機持續執行時會在回報的重置時間到達後自動繼續。手動送訊息、停止對話或關閉此設定會取消等待。遠端對話請在主機設定。",
     "allowFastMode": "允許使用 Fast 模式",
@@ -55,7 +64,12 @@
     "tabGeneral": "一般",
     "tabAgent": "Agent",
     "tabRemote": "遠端",
-    "tabAccounts": "帳號",
+    "tabProviders": "供應商",
+    "providersTitle": "Agent 供應商",
+    "providersHint": "停用後，BAT 會隱藏該供應商的新建工作階段選項，停止查詢用量與自動安裝執行環境。現有工作階段會保留。",
+    "providerSessionTypes": "{{types}}",
+    "providerDisabledHint": "新增工作階段時不會顯示此供應商。",
+    "providerLastEnabled": "至少要啟用一個供應商。",
     "tabRuntime": "執行環境",
     "tabAdvanced": "進階",
     "runtimeManager": "執行環境管理員",
@@ -370,6 +384,7 @@
     "accountRemoteLoginAction": "在 {{host}} 上登入…",
     "accountRemoteLoginChecking": "正在確認遠端登入支援…",
     "accountRemoteLoginUnsupported": "此主機版本不支援遠端登入。請更新主機上的 Better Agent Terminal，或直接從主機終端登入。",
+    "accountApiKeyHint": "此提供者使用 API 金鑰，請在設定中設定。",
     "accountLoggingIn": "登入中…請在瀏覽器完成登入",
     "accountCancelLogin": "取消",
     "remoteHostFallback": "遠端主機",
@@ -576,6 +591,14 @@
   },
 
   "claude": {
+    "placeholderCodex": "傳送訊息給 Codex…",
+    "reloadAgent": "重新載入",
+    "reloadingAgent": "載入中…",
+    "reloadAgentHint": "套用最新 MCP 設定並重新啟動 Agent，保留目前對話（/bat-reload）",
+    "sandboxMode": "Codex 沙箱模式",
+    "approvalPolicy": "Codex 核准原則",
+    "sandboxOption": "沙箱 · {{mode}}",
+    "approvalOption": "核准 · {{policy}}",
     "remoteHistoryUnavailable": "無法載入這段歷史，已保留目前內容。請確認遠端主機已更新。",
     "remoteDetail": "檢視完整資料",
     "previousPart": "上一段",
@@ -776,5 +799,10 @@
     "imageAttached": "已附加圖片",
     "removeImage": "移除圖片",
     "hint": "Ctrl+Enter 傳送 · Ctrl+V 貼上圖片 · ↑↓ 瀏覽歷史"
+  },
+  "providers": {
+    "disabledTitle": "{{provider}} 已停用",
+    "disabledMessage": "工作階段已保留。你可以在這裡重新啟用供應商以繼續對話，也可以到「設定 → 供應商」管理。",
+    "enable": "啟用 {{provider}}"
   }
 }

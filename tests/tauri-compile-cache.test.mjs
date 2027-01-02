@@ -90,12 +90,21 @@ assert.match(packaging, /done < <\(find "\$BAT_RELEASE_DIR\/bundle" -type f/)
 // back 0 on every leg, turning a successful upload into "no installer found".
 assert.doesNotMatch(packaging, /find [^\n]*\/bundle[^\n]*\|\s*while/)
 // The whole point: manifests still get written when part of the matrix failed.
-assert.match(workflow, /release:\s*\n\s+needs:\s*\[create-release, build\]\s*\n\s+if:\s*\$\{\{ always\(\) && needs\.create-release\.result == 'success' \}\}/)
+assert.match(workflow, /release:\s*\n\s+needs:\s*\[verify, create-release, build\]\s*\n\s+if:\s*\$\{\{ always\(\) && needs\.create-release\.result == 'success' \}\}/)
 assert.match(workflow, /bat-server-publish:\s*\n(?:\s*#[^\n]*\n)*\s+needs:\s*\[create-release, bat-server-build\]/)
 // A .dmg-less release must not bump the Homebrew cask to a download that 404s.
 assert.match(workflow, /steps\.legs\.outputs\.has_mac == 'true'/)
 // Nor should a failed Linux leg stop the Windows installer reaching Chocolatey.
-assert.match(workflow, /choco:\s*\n(?:\s*#[^\n]*\n)*\s+needs:\s*\[build, release\]\s*\n(?:\s*#[^\n]*\n)*\s+if:\s*\$\{\{ always\(\)/)
+assert.match(workflow, /choco:\s*\n\s+needs:\s*\[verify, build, release\][\s\S]+?if:\s*>-\s+always\(\)/)
+assert.ok(workflow.indexOf('id: winartifact') > 0)
+assert.ok(workflow.indexOf('id: winartifact') < workflow.indexOf('steps.winartifact.outcome'))
+assert.match(packaging, /if: env\.BAT_ARTIFACT == 'release-win-all-in-one' && !contains\(env\.RELEASE_TAG, '-pre'\)/)
+assert.match(packaging, /name: updater-meta-\S+[\s\S]+?compression-level: 0/)
+assert.match(workflow, /name: bat-server-\S+[\s\S]+?compression-level: 0\s+retention-days: 3/)
+assert.match(warming, /event_name == 'workflow_dispatch' \|\|\s+\(vars.BAT_WARM_RELEASE == 'true'/)
+assert.match(workflow, /group: bat-updater-manifests\s+cancel-in-progress: false/)
+assert.match(workflow, /ref: \$\{\{ needs\.verify\.outputs\.release_sha \}\}/)
+assert.doesNotMatch(workflow, /ref: \$\{\{ env\.RELEASE_TAG \}\}|gh release upload manifests manifests-out\/\*/)
 assert.match(workflow, /steps\.winartifact\.outcome == 'success'/)
 
 // The optional self-hosted Windows leg. Windows is the release's critical path

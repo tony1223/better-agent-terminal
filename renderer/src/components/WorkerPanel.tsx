@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
+import { isPanelFindTarget, registerSearchTerminal } from '../utils/panel-find'
 import { settingsStore } from '../stores/settings-store'
 import { workspaceStore } from '../stores/workspace-store'
 import type { WorkerCommandRequest, WorkerCommandResult } from '../utils/worker-command'
@@ -670,6 +671,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
     terminal.loadAddon(unicode11Addon)
     terminal.unicode.activeVersion = '11'
     terminal.open(containerRef.current)
+    registerSearchTerminal(terminal)
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true
 
@@ -697,7 +699,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
     // listener that copies the xterm selection whenever this panel is the
     // active one and there's something selected.
     const onDocKeyDown = (e: KeyboardEvent) => {
-      if (!isActiveRef.current) return
+      if (!isActiveRef.current || isPanelFindTarget(e.target)) return
       if (e.key === 'End') {
         e.preventDefault()
         e.stopPropagation()
@@ -713,7 +715,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
       void copyText(sel)
     }
     const onCopyShortcut = () => {
-      if (!isActiveRef.current) return
+      if (!isActiveRef.current || isPanelFindTarget(document.activeElement)) return
       const sel = terminal.getSelection()
       if (sel) void copyText(sel)
     }
@@ -751,7 +753,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
     setTimeout(() => doResize(), 100)
 
     // Event listeners
-    const unsubOutput = host.pty.onOutput((id, data) => {
+    const unsubOutput = host.pty.onWorkerOutput(terminalId, (id: string, data: string) => {
       const proc = processesRef.current.find(p => p.ptyId === id)
       if (proc) {
         if (proc.status !== 'running') {
@@ -763,7 +765,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
       }
     })
 
-    const unsubExit = host.pty.onExit((id, exitCode) => {
+    const unsubExit = host.pty.onWorkerExit(terminalId, (id: string, exitCode: number) => {
       const proc = processesRef.current.find(p => p.ptyId === id)
       if (!proc) return
       ptyIdsRef.current.delete(id)
