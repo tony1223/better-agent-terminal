@@ -375,6 +375,8 @@
     "files": "Files",
     "git": "Git",
     "github": "GitHub",
+    "focusMode": "Focus mode",
+    "exitFocusMode": "Exit focus mode",
     "accountLogin": "Login",
     "accountAdd": "Add account…",
     "usageRemainDays": "in {{days}}d {{hours}}h",

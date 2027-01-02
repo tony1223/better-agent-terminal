@@ -12,12 +12,6 @@ export function findTerminal(panel: HTMLElement) {
   return element ? emulators.get(element) : undefined
 }
 
-// Delayed focus after a mount and new approval cards must not redirect
-// keystrokes (especially Enter) while someone is typing a search.
-export function isPanelFindTarget(target: EventTarget | null) {
-  return target instanceof Element && Boolean(target.closest('.panel-find'))
-}
-
 export function isFindShortcut(e: Pick<KeyboardEvent, 'isComposing' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'key'>, inTerminal: boolean) {
   if (e.isComposing || e.altKey || e.key.toLowerCase() !== 'f') return false
   return (e.metaKey && !e.ctrlKey && !e.shiftKey) || (e.ctrlKey && !e.metaKey && (e.shiftKey || !inTerminal))

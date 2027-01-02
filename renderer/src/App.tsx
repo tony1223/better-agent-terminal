@@ -1,6 +1,6 @@
 import { createBackoff, formatError } from './utils/resume-recovery'
 import { host, isTauri } from './host-api'
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react'
+import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import i18next from 'i18next'
 import { workspaceStore } from './stores/workspace-store'
@@ -21,13 +21,14 @@ import { ResizeHandle } from './components/ResizeHandle'
 import { ProfilePanel } from './components/ProfilePanel'
 import { ProfileWindowCloseDialog } from './components/ProfileWindowCloseDialog'
 import { FolderPicker } from './components/FolderPicker'
-import { consumeKeyboardShortcut, isBackquoteShortcutEvent } from './utils/keyboard-shortcuts'
+import { consumeKeyboardShortcut, isBackquoteShortcutEvent, isFocusModeShortcut } from './utils/keyboard-shortcuts'
 import {
   normalizeProfileChangedPayload,
   profileChangeMatchesRemoteOrigin,
   type ProfileEntryLike,
 } from './utils/remote-profile-events'
 import { rememberMountedWorkspace } from './utils/workspace-mounts'
+import { rememberTranscriptPosition, type TranscriptPosition } from './utils/transcript-scroll'
 import type { AppState, EnvVariable, TerminalInstance } from './types'
 import { panelOfPreset } from '../../shared/providers.mjs'
 import { accountSwitchedEvent, hostProviderOf } from './providers/account-routing'
@@ -179,6 +180,27 @@ export default function App() {
   const previewPrevCollapsed = useRef<boolean | null>(null)
   // Panel settings for resizable panels
   const [panelSettings, setPanelSettings] = useState<PanelSettings>(loadPanelSettings)
+  // A temporary layout for this window. Never save it into the shared panel
+  // preferences or change the workspace, session or host activation state.
+  const [focusMode, setFocusMode] = useState(false)
+  const restoreTranscript = useRef<TranscriptPosition | undefined>(undefined)
+  const positionBeforeFocus = useRef<TranscriptPosition | undefined>(undefined)
+  const toggleFocusMode = useCallback(() => {
+    const panel = document.querySelector('.workspace-container.active .terminals-container:not(.hidden) .terminal-wrapper.active')
+    restoreTranscript.current = rememberTranscriptPosition(
+      panel?.querySelector<HTMLElement>('.claude-messages-shell > .claude-messages, .claude-cli-agent-messages') ?? null,
+      positionBeforeFocus.current,
+    )
+    setFocusMode(active => !active)
+  }, [])
+  useLayoutEffect(() => {
+    restoreTranscript.current?.restore()
+    positionBeforeFocus.current = focusMode ? restoreTranscript.current : undefined
+    restoreTranscript.current = undefined
+  }, [focusMode])
+  useEffect(() => {
+    positionBeforeFocus.current = undefined
+  }, [state.focusedTerminalId])
   // Detached workspace support
   const [detachedWorkspaceId] = useState(() => host.workspace.getDetachedId())
   const [detachedIds, setDetachedIds] = useState<Set<string>>(new Set())
@@ -378,6 +400,8 @@ export default function App() {
   useEffect(() => {
     const handler = (e: Event) => {
       const { path, fragment } = (e as CustomEvent).detail as { path: string; fragment?: string }
+      // An explicit preview request needs the right pane to be visible.
+      setFocusMode(false)
       setPreviewMarkdown({
         path,
         fragment,
@@ -422,6 +446,18 @@ export default function App() {
   // Cmd/Ctrl+Left/Right (cycle tabs), Cmd/Ctrl+Up/Down (switch workspace)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (isFocusModeShortcut(e, host.platform === 'darwin')) {
+        if (e.defaultPrevented || !document.querySelector('.workspace-container.active .workspace-focus-toggle')) return
+        consumeKeyboardShortcut(e)
+        if (e.repeat) return
+        const overlays = document.querySelectorAll(
+          '.settings-overlay, .dialog-overlay, .snippet-edit-overlay, .claude-file-picker, .claude-plan-overlay, [aria-modal="true"]',
+        )
+        if (Array.from(overlays).some(el => !el.closest('.workspace-container.hidden, .terminal-wrapper.hidden, .terminals-container.hidden'))) return
+        toggleFocusMode()
+        return
+      }
+
       const isBackquote = isBackquoteShortcutEvent(e)
       const isSessionCycleShortcut = host.platform === 'darwin'
         ? e.ctrlKey && !e.metaKey && !e.altKey
@@ -509,7 +545,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handler, true)
     return () => window.removeEventListener('keydown', handler, true)
-  }, [])
+  }, [toggleFocusMode])
 
   useEffect(() => {
     const unsubscribe = workspaceStore.subscribe(() => {
@@ -1175,6 +1211,14 @@ export default function App() {
 
   // Filter out detached workspaces from main window
   const visibleWorkspaces = state.workspaces.filter(w => !detachedIds.has(w.id))
+  // The exit button lives in the workspace. Never strand an empty window
+  // without the sidebar after closing or detaching its last workspace.
+  const hasWorkspace = detachedWorkspaceId
+    ? state.workspaces.some(w => w.id === detachedWorkspaceId)
+    : visibleWorkspaces.some(w => w.id === state.activeWorkspaceId)
+  useEffect(() => {
+    if (!hasWorkspace || profileStartup.phase !== 'ready') setFocusMode(false)
+  }, [hasWorkspace, profileStartup.phase])
   // Workspace switches do not change the terminal collection. Keep each
   // workspace's array referentially stable so memoized hidden views do not
   // reconcile every mounted terminal and message timeline on every switch.
@@ -1276,6 +1320,8 @@ export default function App() {
           <div className="workspace-container active">
             <WorkspaceView
               workspace={ws}
+              focusMode={focusMode}
+              onToggleFocusMode={toggleFocusMode}
               terminals={terminalsByWorkspace.get(ws.id) ?? EMPTY_TERMINALS}
               focusedTerminalId={state.focusedTerminalId}
               isActive={true}
@@ -1289,7 +1335,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={focusMode && hasWorkspace ? 'app focus-mode' : 'app'}>
       <UpdateBanner />
       <RemoteConnectionBanner
         visible={activeProfileIsRemote && remoteEverConnected && !remoteClientConnected}
@@ -1339,6 +1385,8 @@ export default function App() {
             >
               <WorkspaceView
                 workspace={workspace}
+                focusMode={focusMode}
+                onToggleFocusMode={toggleFocusMode}
                 terminals={terminalsByWorkspace.get(workspace.id) ?? EMPTY_TERMINALS}
                 focusedTerminalId={workspace.id === state.activeWorkspaceId
                   ? state.focusedTerminalId
@@ -1390,8 +1438,9 @@ export default function App() {
         // Markdown preview mode: takes over the entire right panel
         if (previewMarkdown && previewMarkdown.workspaceId === state.activeWorkspaceId) {
           return (
-            <div className="right-sidebar-wrapper" style={{ width: `${panelSettings.snippetSidebar.width}px`, minWidth: `${panelSettings.snippetSidebar.width}px`, display: 'flex', flexDirection: 'column' }}>
+            <div className="right-sidebar-wrapper" style={{ width: panelSettings.snippetSidebar.width, minWidth: panelSettings.snippetSidebar.width }}>
               <MarkdownPreviewPanel
+                isVisible={!focusMode}
                 filePath={previewMarkdown.path}
                 fragment={previewMarkdown.fragment}
                 onClose={closeMarkdownPreview}
@@ -1401,7 +1450,7 @@ export default function App() {
         }
 
         return (
-          <div className="right-sidebar-wrapper" style={{ width: `${panelSettings.snippetSidebar.width}px`, minWidth: `${panelSettings.snippetSidebar.width}px`, display: 'flex', flexDirection: 'column' }}>
+          <div className="right-sidebar-wrapper" style={{ width: panelSettings.snippetSidebar.width, minWidth: panelSettings.snippetSidebar.width }}>
             <div className="right-sidebar-tabs">
               <button className={`right-sidebar-tab${effectiveTab === 'snippets' ? ' active' : ''}`} onClick={() => handleRightPanelTabChange('snippets')}>
                 {t('snippets.title')}
@@ -1421,7 +1470,7 @@ export default function App() {
             <div style={{ flex: 1, overflow: 'hidden' }}>
               {effectiveTab === 'skills' ? (
                 <SkillsPanel
-                  isVisible={true}
+                  isVisible={!focusMode}
                   width={panelSettings.snippetSidebar.width}
                   collapsed={false}
                   onCollapse={handleSnippetCollapse}
@@ -1430,7 +1479,7 @@ export default function App() {
                 />
               ) : effectiveTab === 'agents' ? (
                 <AgentsPanel
-                  isVisible={true}
+                  isVisible={!focusMode}
                   activeSessionId={state.focusedTerminalId ?? null}
                 />
               ) : (

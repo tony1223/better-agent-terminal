@@ -15,7 +15,7 @@ import { normalizeAgentParams } from '../types/agent-profiles'
 import { settingsStore, useSettings } from '../stores/settings-store'
 import { workspaceStore } from '../stores/workspace-store'
 import { previews } from '../utils/terminal-preview'
-import { isPanelFindTarget } from '../utils/panel-find'
+import { isWorkspaceControlTarget } from '../utils/keyboard-shortcuts'
 import { shallowEqual } from '../stores/use-store'
 import { getAgentPreset, type AgentPresetId } from '../types/agent-presets'
 import { LinkedText, FilePreviewModal } from './PathLinker'
@@ -2484,7 +2484,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
 
   // Focus textarea when active without reconciling the full message timeline.
   const focusActiveTextarea = useCallback(() => {
-    if (!isPanelFindTarget(document.activeElement)) textareaRef.current?.focus()
+    if (!isWorkspaceControlTarget(document.activeElement)) textareaRef.current?.focus()
   }, [])
   usePanelActiveEffect(activation, focusActiveTextarea)
 
@@ -3797,7 +3797,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
 
   // Auto-focus permission card when it appears or when panel becomes active again.
   const focusActivePermission = useCallback(() => {
-    if (pendingPermission && permissionCardRef.current && !isPanelFindTarget(document.activeElement)) {
+    if (pendingPermission && permissionCardRef.current && !isWorkspaceControlTarget(document.activeElement)) {
       permissionCardRef.current.focus()
     }
   }, [pendingPermission])
@@ -3816,7 +3816,7 @@ const CodexAgentPanelContent = memo(function CodexAgentPanelContent({ sessionId,
   // controller so workspace switches do not re-render the message history.
   const bindActiveKeyboard = useCallback(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (isPanelFindTarget(e.target)) return
+      if (isWorkspaceControlTarget(e.target)) return
       // Ctrl+P: open file picker
       if ((e.ctrlKey || e.metaKey) && e.key === 'p') {
         e.preventDefault()

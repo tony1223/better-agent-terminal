@@ -353,6 +353,10 @@
 }
 
 /* Main Content */
+.app.focus-mode > :is(.sidebar, .right-sidebar-collapsed, .right-sidebar-wrapper, .resize-handle-horizontal) {
+  display: none;
+}
+
 .main-content {
   flex: 1;
   display: flex;
@@ -444,6 +448,7 @@
 
 /* Workspace Tab Bar */
 .workspace-tab-bar {
+  container: workspace-tabs / inline-size;
   display: flex;
   gap: 0;
   background: var(--bg-secondary);
@@ -453,6 +458,7 @@
 }
 
 .workspace-tab-btn {
+  white-space: nowrap;
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
@@ -479,10 +485,76 @@
 .workspace-tab-spacer {
   flex: 1;
   min-width: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.workspace-focus-toggle,
+.workspace-focus-add {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.workspace-focus-toggle {
+  align-self: center;
+  margin-right: 6px;
+}
+
+.workspace-focus-toggle[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-color) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent-color) 60%, transparent);
+  color: var(--text-primary);
+}
+
+.workspace-focus-toggle[aria-pressed="true"] + .workspace-account-chip-wrap {
+  max-width: 25cqw;
+}
+
+.workspace-focus-toggle:hover,
+.workspace-focus-add:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.workspace-focus-name {
+  max-width: 35%;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.workspace-focus-sessions {
+  min-width: 0;
+  max-width: min(210px, 55%);
+  height: 22px;
+  font-size: 11px;
+  padding: 0 4px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
 .workspace-account-chip-wrap {
   position: relative;
+  min-width: 0;
   display: flex;
   align-items: center;
   height: 100%;
@@ -493,7 +565,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: min(360px, 42vw);
+  max-width: min(360px, 42vw, 100%);
   height: 22px;
   padding: 0 8px;
   background: var(--bg-tertiary);
@@ -548,6 +620,36 @@
   line-height: 1.4;
 }
 
+@container workspace-tabs (max-width: 630px) {
+  .workspace-focus-toggle span,
+  .workspace-account-version,
+  .workspace-account-plan {
+    display: none;
+  }
+
+  .workspace-tab-btn {
+    padding-inline: 9px;
+  }
+}
+
+@container workspace-tabs (max-width: 390px) {
+  .workspace-tab-btn {
+    padding-inline: 5px;
+    font-size: 11px;
+  }
+
+  .workspace-focus-toggle {
+    padding-inline: 4px;
+    margin-right: 3px;
+  }
+
+  .workspace-account-chip {
+    padding-inline: 4px;
+    gap: 3px;
+    overflow: hidden;
+  }
+}
+
 .workspace-account-menu {
   position: absolute;
   top: 28px;
@@ -555,8 +657,8 @@
   z-index: 20;
   display: flex;
   flex-direction: column;
-  min-width: 280px;
-  max-width: min(520px, 90vw);
+  min-width: min(280px, 100cqw - 16px);
+  max-width: min(520px, 100cqw - 16px);
   padding: 4px;
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);

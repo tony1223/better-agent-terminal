@@ -373,6 +373,8 @@
     "files": "檔案",
     "git": "Git",
     "github": "GitHub",
+    "focusMode": "專注模式",
+    "exitFocusMode": "退出專注模式",
     "accountLogin": "登入",
     "accountAdd": "新增帳號…",
     "usageRemainDays": "{{days}} 天 {{hours}} 小時後",

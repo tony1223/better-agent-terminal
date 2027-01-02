@@ -5,12 +5,13 @@ import { MarkdownPreview } from './MarkdownPreview'
 import { formatErrorMessage } from '../utils/error-message'
 
 interface MarkdownPreviewPanelProps {
+  isVisible: boolean
   filePath: string
   fragment?: string
   onClose: () => void
 }
 
-export function MarkdownPreviewPanel({ filePath, fragment, onClose }: MarkdownPreviewPanelProps) {
+export function MarkdownPreviewPanel({ isVisible, filePath, fragment, onClose }: MarkdownPreviewPanelProps) {
   const { t } = useTranslation()
   const [content, setContent] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -70,7 +71,8 @@ export function MarkdownPreviewPanel({ filePath, fragment, onClose }: MarkdownPr
 
   useEffect(() => {
     if (searchOpen) {
-      setTimeout(() => searchInputRef.current?.focus(), 50)
+      const timer = setTimeout(() => searchInputRef.current?.focus(), 50)
+      return () => clearTimeout(timer)
     }
   }, [searchOpen])
 
@@ -165,6 +167,7 @@ export function MarkdownPreviewPanel({ filePath, fragment, onClose }: MarkdownPr
   }, [currentMatch, matchCount])
 
   useEffect(() => {
+    if (!isVisible) return
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault()
@@ -181,7 +184,7 @@ export function MarkdownPreviewPanel({ filePath, fragment, onClose }: MarkdownPr
 
     document.addEventListener('keydown', handleKeyDown, true)
     return () => document.removeEventListener('keydown', handleKeyDown, true)
-  }, [searchOpen])
+  }, [searchOpen, isVisible])
 
   // Watch for file changes
   useEffect(() => {

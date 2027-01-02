@@ -36,8 +36,8 @@ for (const panel of ['ClaudeAgentPanel', 'CodexAgentPanel']) {
     const start = source.indexOf(`const ${handler} =`)
     const focus = source.indexOf('.focus(', start)
     assert.ok(start >= 0 && focus > start)
-    assert.match(source.slice(start, focus), /!isPanelFindTarget\(document\.activeElement\)/, `${panel} ${handler}`)
+    assert.match(source.slice(start, focus), /!isWorkspaceControlTarget\(document\.activeElement\)/, `${panel} ${handler}`)
   }
-  assert.match(source, /const handleGlobalKeyDown = [^\n]+\{\s*if \(isPanelFindTarget\(e\.target\)\) return/, panel)
+  assert.match(source, /const handleGlobalKeyDown = [^\n]+\{\s*if \(isWorkspaceControlTarget\(e\.target\)\) return/, panel)
 }
 console.log('panel find tests passed')

@@ -366,6 +366,8 @@
     "files": "ファイル",
     "git": "Git",
     "github": "GitHub",
+    "focusMode": "集中モード",
+    "exitFocusMode": "集中モードを終了",
     "accountLogin": "ログイン",
     "accountAdd": "アカウントを追加…",
     "usageRemainDays": "{{days}}日{{hours}}時間後",

@@ -360,6 +360,8 @@
     "files": "文件",
     "git": "Git",
     "github": "GitHub",
+    "focusMode": "专注模式",
+    "exitFocusMode": "退出专注模式",
     "accountLogin": "登录",
     "accountAdd": "添加账号…",
     "usageRemainDays": "{{days}} 天 {{hours}} 小时后",

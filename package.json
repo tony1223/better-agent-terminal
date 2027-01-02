@@ -41,7 +41,7 @@
     "test:file-preview-types": "tsx tests/file-preview-types.test.ts",
     "test:pty-input-writer": "tsx tests/pty-input-writer.test.ts",
     "test:workspace-move-drag": "tsx tests/workspace-move-drag.test.ts",
-    "test:workspace-switch-performance": "tsx tests/workspace-switch-performance.test.ts",
+    "test:workspace-switch-performance": "tsx tests/workspace-switch-performance.test.ts && tsx tests/transcript-scroll.test.ts",
     "test:workspace-sdk-session-owner": "tsx tests/workspace-sdk-session-owner.test.ts",
     "test:workspace-permission-mode": "tsx tests/workspace-permission-mode.test.ts",
     "test:remote-profile-events": "tsx tests/remote-profile-event-routing.test.ts",
@@ -122,7 +122,7 @@
     "test:release-upload": "node tests/upload-release-asset.test.mjs",
     "test:resume-recovery": "tsx tests/resume-recovery.test.ts && tsx tests/claude-history-paging.test.ts",
     "test:terminal-eol": "tsx tests/terminal-eol.test.ts",
-    "test:terminal-output": "tsx tests/terminal-output.test.ts && tsx tests/panel-find.test.ts",
+    "test:terminal-output": "tsx tests/terminal-output.test.ts && tsx tests/panel-find.test.ts && tsx tests/keyboard-shortcuts.test.ts",
     "test:projects": "node --test node-sidecar/tests/projects.test.mjs && tsx tests/projects-sidebar.test.ts"
   },
   "dependencies": {

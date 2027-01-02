@@ -1,5 +1,7 @@
 /* Right sidebar tab bar */
 .right-sidebar-wrapper {
+  display: flex;
+  flex-direction: column;
   background: var(--bg-secondary, #1e1e1e);
   border-left: 1px solid var(--border-color, #333);
 }

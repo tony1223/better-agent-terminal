@@ -4,7 +4,8 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
-import { isPanelFindTarget, registerSearchTerminal } from '../utils/panel-find'
+import { registerSearchTerminal } from '../utils/panel-find'
+import { isWorkspaceControlTarget } from '../utils/keyboard-shortcuts'
 import { settingsStore } from '../stores/settings-store'
 import { workspaceStore } from '../stores/workspace-store'
 import type { WorkerCommandRequest, WorkerCommandResult } from '../utils/worker-command'
@@ -699,7 +700,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
     // listener that copies the xterm selection whenever this panel is the
     // active one and there's something selected.
     const onDocKeyDown = (e: KeyboardEvent) => {
-      if (!isActiveRef.current || isPanelFindTarget(e.target)) return
+      if (!isActiveRef.current || isWorkspaceControlTarget(e.target)) return
       if (e.key === 'End') {
         e.preventDefault()
         e.stopPropagation()
@@ -715,7 +716,7 @@ export const WorkerPanel = memo(function WorkerPanel({ terminalId, procfilePath,
       void copyText(sel)
     }
     const onCopyShortcut = () => {
-      if (!isActiveRef.current || isPanelFindTarget(document.activeElement)) return
+      if (!isActiveRef.current || isWorkspaceControlTarget(document.activeElement)) return
       const sel = terminal.getSelection()
       if (sel) void copyText(sel)
     }

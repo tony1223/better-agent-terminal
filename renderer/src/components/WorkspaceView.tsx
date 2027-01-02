@@ -93,6 +93,8 @@ interface WorkspaceViewProps {
   terminals: TerminalInstance[]
   focusedTerminalId: string | null
   isActive: boolean
+  focusMode: boolean
+  onToggleFocusMode: () => void
   isRemoteConnected?: boolean
   remoteHostLabel?: string
 }
@@ -171,7 +173,7 @@ export function clearInitializedWorkspaces(): void {
   initializedWorkspaces.clear()
 }
 
-export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals, focusedTerminalId, isActive, isRemoteConnected = false, remoteHostLabel }: Readonly<WorkspaceViewProps>) {
+export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals, focusedTerminalId, isActive, focusMode, onToggleFocusMode, isRemoteConnected = false, remoteHostLabel }: Readonly<WorkspaceViewProps>) {
   const { t, i18n } = useTranslation()
   const [showCloseConfirm, setShowCloseConfirm] = useState<string | null>(null)
   const [thumbnailSettings, setThumbnailSettings] = useState<ThumbnailSettings>(loadThumbnailSettings)
@@ -1191,8 +1193,8 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
     return true
   }, [agentTerminal, handleTabChange])
 
-  // Show all terminals in thumbnail bar (clicking switches focus)
-  const thumbnailTerminals = terminals
+  const focusLabel = focusMode ? t('workspace.exitFocusMode') : t('workspace.focusMode')
+  const focusShortcut = host.platform === 'darwin' ? '⌘⇧M' : 'Ctrl+Shift+M'
 
   return (
     <div className="workspace-view">
@@ -1224,7 +1226,67 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
             {t('workspace.github')}
           </button>
         )}
-        <div className="workspace-tab-spacer" />
+        <div className="workspace-tab-spacer">
+          {focusMode && isActive && (
+            <>
+              <span className="workspace-focus-name" title={workspace.folderPath}>
+                {workspace.alias || workspace.name}
+              </span>
+              {terminals.length > 1 && (
+                <select
+                  className="workspace-focus-sessions"
+                  aria-label={t('terminal.workspaceSessions')}
+                  value={mainTerminalId}
+                  onChange={event => {
+                    event.currentTarget.blur()
+                    handleFocus(event.target.value)
+                  }}
+                >
+                  {terminals.map((terminal, index) => (
+                    <option key={terminal.id} value={terminal.id}>
+                      {index + 1} · {terminal.alias || terminal.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button" className="workspace-focus-add"
+                aria-label={t('terminal.addTerminalOrAgent')}
+                title={t('terminal.addTerminalOrAgent')}
+                onClick={() => {
+                  if (activeTab !== 'terminal') handleTabChange('terminal')
+                  setShowQuickPick(true)
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                  <path d="M8 2v12M2 8h12" />
+                </svg>
+              </button>
+            </>
+          )}
+        </div>
+        <button
+          type="button" className="workspace-focus-toggle"
+          aria-pressed={focusMode}
+          aria-label={focusLabel}
+          aria-keyshortcuts={host.platform === 'darwin' ? 'Meta+Shift+M' : 'Control+Shift+M'}
+          title={`${focusLabel} (${focusShortcut})`}
+          onMouseDown={event => {
+            // A pointer toggle should not steal the caret from a draft, the
+            // shell or an open search. Keyboard users can still tab here.
+            if (event.button === 0 && document.activeElement?.closest('.terminals-container, .workspace-tab-content')) {
+              event.preventDefault()
+            }
+          }}
+          onClick={onToggleFocusMode}
+        >
+          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d={focusMode
+              ? 'M7 2v5H2 M13 2v5h5 M7 18v-5H2 M13 18v-5h5'
+              : 'M7 3H3v4 M13 3h4v4 M7 17H3v-4 M13 17h4v-4'} />
+          </svg>
+          <span>{focusLabel}</span>
+        </button>
         {accountChip && (
           <div className="workspace-account-chip-wrap">
             <button
@@ -1419,8 +1481,9 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
         </Suspense>
       )}
 
-      {/* Resize handle for thumbnail bar */}
-      {!thumbnailSettings.collapsed && (
+      {/* Release preview subscribers while focused, leaving the PTYs and the
+          bounded preview cache intact. Keep the saved collapse and size. */}
+      {!focusMode && !thumbnailSettings.collapsed && (
         <ResizeHandle
           direction="vertical"
           onResize={handleThumbnailResize}
@@ -1428,28 +1491,30 @@ export const WorkspaceView = memo(function WorkspaceView({ workspace, terminals,
         />
       )}
 
-      <ThumbnailBar
-        terminals={thumbnailTerminals}
-        focusedTerminalId={focusedTerminalId}
-        isActive={isActive}
-        onFocus={handleFocus}
-        onAddTerminal={handleAddTerminal}
-        onAddWorktreeTerminal={isGitRepo ? handleAddWorktreeTerminal : undefined}
-        onAddAgent={handleAddAgent}
-        onAddWorker={handleAddWorker}
-        detectedProcfiles={detectedProcfiles}
-        agentPresets={getVisiblePresets().filter(p =>
-          p.id !== 'none'
-          && (!p.needsGitRepo || isGitRepo)
-          && (offeredPresetIds === null || offeredPresetIds.includes(p.id))
-        )}
-        onReorder={handleReorderTerminals}
-        onCloseTerminal={handleCloseTerminal}
-        showAddButton={true}
-        height={thumbnailSettings.height}
-        collapsed={thumbnailSettings.collapsed}
-        onCollapse={handleThumbnailCollapse}
-      />
+      {!focusMode && (
+        <ThumbnailBar
+          terminals={terminals}
+          focusedTerminalId={focusedTerminalId}
+          isActive={isActive}
+          onFocus={handleFocus}
+          onAddTerminal={handleAddTerminal}
+          onAddWorktreeTerminal={isGitRepo ? handleAddWorktreeTerminal : undefined}
+          onAddAgent={handleAddAgent}
+          onAddWorker={handleAddWorker}
+          detectedProcfiles={detectedProcfiles}
+          agentPresets={getVisiblePresets().filter(p =>
+            p.id !== 'none'
+            && (!p.needsGitRepo || isGitRepo)
+            && (offeredPresetIds === null || offeredPresetIds.includes(p.id))
+          )}
+          onReorder={handleReorderTerminals}
+          onCloseTerminal={handleCloseTerminal}
+          showAddButton={true}
+          height={thumbnailSettings.height}
+          collapsed={thumbnailSettings.collapsed}
+          onCollapse={handleThumbnailCollapse}
+        />
+      )}
 
       {showCloseConfirm && (() => {
         const target = terminals.find(t => t.id === showCloseConfirm)

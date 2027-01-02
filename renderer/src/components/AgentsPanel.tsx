@@ -22,14 +22,16 @@ export function AgentsPanel({ isVisible, activeSessionId }: AgentsPanelProps) {
   // Fetch agents from SDK — retry until available (queryInstance needs first query)
   useEffect(() => {
     if (retryRef.current) { clearInterval(retryRef.current); retryRef.current = null }
+    if (!isVisible) return
     if (!activeSessionId) {
       setAgents([])
       return
     }
 
+    let cancelled = false
     const fetchAgents = () => {
       host.claude.getSupportedAgents(activeSessionId).then(result => {
-        if (result?.length) {
+        if (!cancelled && result?.length) {
           setAgents(result)
           if (retryRef.current) { clearInterval(retryRef.current); retryRef.current = null }
         }
@@ -40,9 +42,10 @@ export function AgentsPanel({ isVisible, activeSessionId }: AgentsPanelProps) {
     retryRef.current = setInterval(fetchAgents, 3000)
 
     return () => {
+      cancelled = true
       if (retryRef.current) { clearInterval(retryRef.current); retryRef.current = null }
     }
-  }, [activeSessionId])
+  }, [activeSessionId, isVisible])
 
   // Listen for broadcast from ClaudeAgentPanel
   useEffect(() => {

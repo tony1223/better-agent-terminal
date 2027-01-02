@@ -141,7 +141,7 @@ export function NewTerminalQuickPick({ isGitRepo, supportedPresetIds, onSelect, 
   }, [index])
 
   return (
-    <div className="claude-file-picker" onClick={onClose}>
+    <div className="claude-file-picker workspace-quick-pick" onClick={onClose}>
       <div className="claude-file-picker-box" onClick={e => e.stopPropagation()}>
         <input
           ref={inputRef}

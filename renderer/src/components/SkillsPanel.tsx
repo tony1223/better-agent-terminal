@@ -39,14 +39,16 @@ export function SkillsPanel({ isVisible, activeCwd, activeSessionId }: SkillsPan
   // Fetch SDK supported commands — retry until available (queryInstance needs first query)
   useEffect(() => {
     if (retryRef.current) { clearInterval(retryRef.current); retryRef.current = null }
+    if (!isVisible) return
     if (!activeSessionId) {
       setSdkCommands([])
       return
     }
 
+    let cancelled = false
     const fetchCommands = () => {
       host.claude.getSupportedCommands(activeSessionId).then(cmds => {
-        if (cmds?.length) {
+        if (!cancelled && cmds?.length) {
           setSdkCommands(cmds.map(c => ({
             name: c.name,
             description: c.description,
@@ -61,9 +63,10 @@ export function SkillsPanel({ isVisible, activeCwd, activeSessionId }: SkillsPan
     retryRef.current = setInterval(fetchCommands, 3000)
 
     return () => {
+      cancelled = true
       if (retryRef.current) { clearInterval(retryRef.current); retryRef.current = null }
     }
-  }, [activeSessionId])
+  }, [activeSessionId, isVisible])
 
   // Listen for broadcast from ClaudeAgentPanel
   useEffect(() => {
@@ -85,14 +88,17 @@ export function SkillsPanel({ isVisible, activeCwd, activeSessionId }: SkillsPan
 
   // Scan filesystem .claude/commands/
   useEffect(() => {
+    if (!isVisible) return
     if (!activeCwd) {
       setFsCommands([])
       return
     }
+    let cancelled = false
     host.claude.scanSkills(activeCwd).then(results => {
-      setFsCommands(results)
-    }).catch(() => setFsCommands([]))
-  }, [activeCwd])
+      if (!cancelled) setFsCommands(results)
+    }).catch(() => { if (!cancelled) setFsCommands([]) })
+    return () => { cancelled = true }
+  }, [activeCwd, isVisible])
 
   // Classify: custom (top) vs built-in (bottom)
   const { customItems, builtinItems } = useMemo(() => {

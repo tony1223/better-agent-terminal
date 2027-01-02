@@ -6,7 +6,8 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { isFindShortcut, isPanelFindTarget, registerSearchTerminal } from '../utils/panel-find'
+import { isFindShortcut, registerSearchTerminal } from '../utils/panel-find'
+import { isFocusModeShortcut, isWorkspaceControlTarget } from '../utils/keyboard-shortcuts'
 import { workspaceStore } from '../stores/workspace-store'
 import { settingsStore } from '../stores/settings-store'
 import type { AgentPresetId } from '../types/agent-presets'
@@ -395,7 +396,7 @@ export const TerminalPanel = memo(function TerminalPanel({
         requestAnimationFrame(() => {
           terminal.clearTextureAtlas()
           terminal.refresh(0, terminal.rows - 1)
-          if (!isPanelFindTarget(document.activeElement)) terminal.focus()
+          if (!isWorkspaceControlTarget(document.activeElement)) terminal.focus()
 
           // Full-screen TUIs (Claude/Codex/etc.) on the alternate buffer can return
           // from display:none with stale geometry: when the panel is re-shown at the
@@ -548,7 +549,7 @@ export const TerminalPanel = memo(function TerminalPanel({
       const container = containerRef.current
       if (!container || !isActiveRef.current || !ptyReadyRef.current) return
       if (!isTerminalKeyboardEventTarget(container, event.target)) return
-      if (isFindShortcut(event, true)) return
+      if (isFindShortcut(event, true) || isFocusModeShortcut(event, host.platform === 'darwin')) return
 
       if (imeComposing && event.key === 'Enter') {
         event.preventDefault()
